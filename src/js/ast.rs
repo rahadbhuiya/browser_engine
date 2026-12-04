@@ -13,19 +13,33 @@ pub enum BinaryOp {
     Sub,
     Mul,
     Div,
-    Equal,        // ==
-    StrictEqual,  // ===
-    NotEqual,     // !=
-    LessThan,     // <
-    GreaterThan,  // >
-    LessEqual,    // <=
-    GreaterEqual, // >=
+    Mod,
+    Equal,          // ==
+    StrictEqual,    // ===
+    NotEqual,       // !=
+    StrictNotEqual, // !==
+    LessThan,       // <
+    GreaterThan,    // >
+    LessEqual,      // <=
+    GreaterEqual,   // >=
+    And,            // &&
+    Or,             // ||
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnaryOp {
+    Not,
+    Neg,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Literal(Literal),
     Identifier(String),
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
     Binary {
         op: BinaryOp,
         left: Box<Expr>,
@@ -42,6 +56,16 @@ pub enum Expr {
     Member {
         object: Box<Expr>,
         property: String,
+    },
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Array(Vec<Expr>),
+    Object(Vec<(String, Expr)>),
+    Function {
+        params: Vec<String>,
+        body: Vec<Stmt>,
     },
 }
 
@@ -60,6 +84,12 @@ pub enum Stmt {
     },
     While {
         condition: Expr,
+        body: Box<Stmt>,
+    },
+    For {
+        init: Option<Box<Stmt>>,
+        condition: Option<Expr>,
+        update: Option<Expr>,
         body: Box<Stmt>,
     },
     FunctionDecl {

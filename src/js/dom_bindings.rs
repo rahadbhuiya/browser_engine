@@ -237,6 +237,37 @@ pub fn execute_js_on_dom(script: &str, dom: &mut Dom) {
         Value::NodeList(Vec::new())
     });
 
+    vm.register_native_fn("document.createElement", move |_vm, args| {
+        let tag = args
+            .first()
+            .map(|a| a.to_string().to_ascii_lowercase())
+            .unwrap_or_else(|| "div".to_string());
+        unsafe {
+            let dom_ref = &mut *(dom_ptr_val as *mut Dom);
+            let new_id = dom_ref.nodes.len();
+            dom_ref.nodes.push(crate::dom::DomNode {
+                node_type: NodeType::Element(crate::dom::ElementData::new(tag, Vec::new())),
+                parent: None,
+                children: Vec::new(),
+            });
+            Value::DomNode(new_id)
+        }
+    });
+
+    vm.register_native_fn("document.createTextNode", move |_vm, args| {
+        let text = args.first().map(|a| a.to_string()).unwrap_or_default();
+        unsafe {
+            let dom_ref = &mut *(dom_ptr_val as *mut Dom);
+            let new_id = dom_ref.nodes.len();
+            dom_ref.nodes.push(crate::dom::DomNode {
+                node_type: NodeType::Text(text),
+                parent: None,
+                children: Vec::new(),
+            });
+            Value::DomNode(new_id)
+        }
+    });
+
     vm.register_native_fn("window.matchMedia", move |_vm, args| {
         let media = args.first().map(|a| a.to_string()).unwrap_or_default();
         let matches = eval_match_media(&media, 1280.0);
@@ -345,14 +376,246 @@ pub fn execute_js_on_dom(script: &str, dom: &mut Dom) {
         Value::Undefined
     });
 
+    let listeners: std::rc::Rc<
+        std::cell::RefCell<std::collections::HashMap<(usize, String), Vec<super::bytecode::JsFunction>>>,
+    > = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+
+    let listeners_add = listeners.clone();
     vm.register_native_fn("el.addEventListener", move |_vm, args| {
         if let (Some(Value::DomNode(id)), Some(ev)) = (args.first(), args.get(1)) {
-            println!("JS Element #{}: registered '{}' listener", id, ev);
+            let ev_name = ev.to_string();
+            if let Some(Value::Function(cb)) = args.get(2) {
+                listeners_add
+                    .borrow_mut()
+                    .entry((*id, ev_name))
+                    .or_default()
+                    .push(cb.clone());
+            }
         }
         Value::Undefined
     });
 
+    let listeners_dispatch = listeners;
+    vm.register_native_fn("el.dispatchEvent", move |vm, args| {
+        if let (Some(Value::DomNode(target_id)), Some(ev)) = (args.first(), args.get(1)) {
+            let ev_name = ev.to_string();
+            let mut chain = Vec::new();
+            unsafe {
+                let dom_ref = &*(dom_ptr_val as *const Dom);
+                let mut cur = Some(*target_id);
+                while let Some(nid) = cur {
+                    chain.push(nid);
+                    cur = dom_ref.parent(nid);
+                }
+            }
+            for nid in chain {
+                let cbs = listeners_dispatch
+                    .borrow()
+                    .get(&(nid, ev_name.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                for cb in cbs {
+                    let ev_obj = Value::Object(std::rc::Rc::new(std::cell::RefCell::new(
+                        std::collections::HashMap::from([
+                            ("type".to_string(), Value::String(ev_name.clone())),
+                            ("target".to_string(), Value::DomNode(*target_id)),
+                            ("currentTarget".to_string(), Value::DomNode(nid)),
+                        ]),
+                    )));
+                    vm.call_function(&cb, &[ev_obj]);
+                }
+            }
+        }
+        Value::Boolean(true)
+    });
+
+    vm.register_native_fn("el.appendChild", move |_vm, args| {
+        if let (Some(Value::DomNode(parent_id)), Some(Value::DomNode(child_id))) =
+            (args.first(), args.get(1))
+        {
+            unsafe {
+                let dom_ref = &mut *(dom_ptr_val as *mut Dom);
+                dom_append_child(dom_ref, *parent_id, *child_id);
+            }
+            return Value::DomNode(*child_id);
+        }
+        Value::Undefined
+    });
+
+    vm.register_native_fn("el.removeChild", move |_vm, args| {
+        if let (Some(Value::DomNode(parent_id)), Some(Value::DomNode(child_id))) =
+            (args.first(), args.get(1))
+        {
+            unsafe {
+                let dom_ref = &mut *(dom_ptr_val as *mut Dom);
+                dom_remove_child(dom_ref, *parent_id, *child_id);
+            }
+            return Value::DomNode(*child_id);
+        }
+        Value::Undefined
+    });
+
+    vm.register_native_fn("el.insertBefore", move |_vm, args| {
+        if let (
+            Some(Value::DomNode(parent_id)),
+            Some(Value::DomNode(new_id)),
+            Some(Value::DomNode(ref_id)),
+        ) = (args.first(), args.get(1), args.get(2))
+        {
+            unsafe {
+                let dom_ref = &mut *(dom_ptr_val as *mut Dom);
+                dom_insert_before(dom_ref, *parent_id, *new_id, *ref_id);
+            }
+            return Value::DomNode(*new_id);
+        }
+        Value::Undefined
+    });
+
+    vm.register_native_fn("el.get_textContent", move |_vm, args| {
+        if let Some(Value::DomNode(id)) = args.first() {
+            unsafe {
+                let dom_ref = &*(dom_ptr_val as *const Dom);
+                return Value::String(dom_ref.text_content(*id));
+            }
+        }
+        Value::String(String::new())
+    });
+
+    vm.register_native_fn("el.set_textContent", move |_vm, args| {
+        if let (Some(Value::DomNode(id)), Some(val)) = (args.first(), args.get(1)) {
+            let text = val.to_string();
+            unsafe {
+                let dom_ref = &mut *(dom_ptr_val as *mut Dom);
+                dom_set_text_content(dom_ref, *id, text);
+            }
+        }
+        Value::Undefined
+    });
+
+    vm.register_native_fn("el.set_innerHTML", move |_vm, args| {
+        if let (Some(Value::DomNode(id)), Some(val)) = (args.first(), args.get(1)) {
+            let html = val.to_string();
+            unsafe {
+                let dom_ref = &mut *(dom_ptr_val as *mut Dom);
+                dom_set_inner_html(dom_ref, *id, &html);
+            }
+        }
+        Value::Undefined
+    });
+
+    vm.register_native_fn("el.get_id", move |_vm, args| {
+        if let Some(Value::DomNode(id)) = args.first() {
+            unsafe {
+                let dom_ref = &*(dom_ptr_val as *const Dom);
+                if let Some(el) = dom_ref.element_at(*id) {
+                    return Value::String(el.id.clone().unwrap_or_default());
+                }
+            }
+        }
+        Value::String(String::new())
+    });
+
+    vm.register_native_fn("el.get_tagName", move |_vm, args| {
+        if let Some(Value::DomNode(id)) = args.first() {
+            unsafe {
+                let dom_ref = &*(dom_ptr_val as *const Dom);
+                if let Some(el) = dom_ref.element_at(*id) {
+                    return Value::String(el.tag.to_ascii_uppercase());
+                }
+            }
+        }
+        Value::String(String::new())
+    });
+
     vm.run(&chunk);
+    vm.drain_microtasks();
+}
+
+fn dom_detach_child(dom: &mut Dom, child_id: usize) {
+    if let Some(old_parent) = dom.nodes.get(child_id).and_then(|n| n.parent) {
+        if let Some(p) = dom.nodes.get_mut(old_parent) {
+            p.children.retain(|&c| c != child_id);
+        }
+    }
+    if let Some(c) = dom.nodes.get_mut(child_id) {
+        c.parent = None;
+    }
+}
+
+fn dom_append_child(dom: &mut Dom, parent_id: usize, child_id: usize) {
+    if parent_id >= dom.nodes.len() || child_id >= dom.nodes.len() || parent_id == child_id {
+        return;
+    }
+    dom_detach_child(dom, child_id);
+    dom.nodes[child_id].parent = Some(parent_id);
+    dom.nodes[parent_id].children.push(child_id);
+}
+
+fn dom_remove_child(dom: &mut Dom, parent_id: usize, child_id: usize) {
+    if let Some(p) = dom.nodes.get_mut(parent_id) {
+        p.children.retain(|&c| c != child_id);
+    }
+    if let Some(c) = dom.nodes.get_mut(child_id) {
+        if c.parent == Some(parent_id) {
+            c.parent = None;
+        }
+    }
+}
+
+fn dom_insert_before(dom: &mut Dom, parent_id: usize, new_id: usize, ref_id: usize) {
+    if parent_id >= dom.nodes.len() || new_id >= dom.nodes.len() {
+        return;
+    }
+    dom_detach_child(dom, new_id);
+    dom.nodes[new_id].parent = Some(parent_id);
+    let children = &mut dom.nodes[parent_id].children;
+    if let Some(pos) = children.iter().position(|&c| c == ref_id) {
+        children.insert(pos, new_id);
+    } else {
+        children.push(new_id);
+    }
+}
+
+fn dom_set_text_content(dom: &mut Dom, node_id: usize, text: String) {
+    if node_id >= dom.nodes.len() {
+        return;
+    }
+    dom.nodes[node_id].children.clear();
+    if !text.is_empty() {
+        let text_id = dom.nodes.len();
+        dom.nodes.push(crate::dom::DomNode {
+            node_type: NodeType::Text(text),
+            parent: Some(node_id),
+            children: Vec::new(),
+        });
+        dom.nodes[node_id].children.push(text_id);
+    }
+}
+
+fn dom_clone_subtree(src: &Dom, src_id: usize, dst: &mut Dom, dst_parent: usize) {
+    let node = &src.nodes[src_id];
+    let new_id = dst.nodes.len();
+    dst.nodes.push(crate::dom::DomNode {
+        node_type: node.node_type.clone(),
+        parent: Some(dst_parent),
+        children: Vec::new(),
+    });
+    dst.nodes[dst_parent].children.push(new_id);
+    for &child in &node.children {
+        dom_clone_subtree(src, child, dst, new_id);
+    }
+}
+
+fn dom_set_inner_html(dom: &mut Dom, node_id: usize, html: &str) {
+    if node_id >= dom.nodes.len() {
+        return;
+    }
+    dom.nodes[node_id].children.clear();
+    let frag_dom = crate::dom::build_dom(crate::html::Tokenizer::new(html).tokenize());
+    let root_children = frag_dom.nodes[frag_dom.root].children.clone();
+    for child in root_children {
+        dom_clone_subtree(&frag_dom, child, dom, node_id);
+    }
 }
 
 fn matches_simple_selector(el: &crate::dom::ElementData, sel: &str) -> bool {

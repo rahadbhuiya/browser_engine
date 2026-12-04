@@ -649,7 +649,7 @@ fn main() {
                                         if let Some(id_str) = src.strip_prefix("svg://") {
                                             if let Ok(svg_id) = id_str.parse::<usize>() {
                                                 if let Some(decoded) = render::svg::rasterize_dom_svg(
-                                                    &tab_manager.active_tab().dom,
+                                                    &dom_tree,
                                                     svg_id,
                                                 ) {
                                                     if let Ok(mut cache) = image_pipeline.cache.lock() {

@@ -211,4 +211,71 @@ mod tests {
         assert!(!closed);
         assert!(dom_bindings::dom_class_contains(&dom, nav_id, "d-none"));
     }
+
+    #[test]
+    fn test_closures_arrow_functions_arrays_and_objects() {
+        let code = r#"
+            const makeAdder = (x) => (y) => x + y;
+            const add10 = makeAdder(10);
+            let sum = add10(5);
+
+            const nums = [1, 2, 3, 4];
+            const doubled = nums.map(n => n * 2);
+            const big = doubled.filter(n => n > 4);
+            let total = 0;
+            for (let i = 0; i < big.length; i = i + 1) {
+                total = total + big[i];
+            }
+
+            const obj = { count: sum + total };
+            obj.count = obj.count + 1;
+            const finalVal = obj.count;
+        "#;
+        let program = JsParser::new(JsLexer::new(code).tokenize()).parse();
+        let chunk = Compiler::new().compile(&program);
+        let mut vm = VM::new();
+        vm.run(&chunk);
+        assert_eq!(vm.globals.get("sum"), Some(&Value::Number(15.0)));
+        assert_eq!(vm.globals.get("total"), Some(&Value::Number(14.0)));
+        assert_eq!(vm.globals.get("finalVal"), Some(&Value::Number(30.0)));
+    }
+
+    #[test]
+    fn test_promise_microtasks_and_dom_mutation_bubbling() {
+        let html = r#"<html><body><div id="root"></div></body></html>"#;
+        let mut dom = build_dom(Tokenizer::new(html).tokenize());
+
+        let script = r#"
+            const root = document.getElementById("root");
+            const child = document.createElement("span");
+            child.setAttribute("id", "child-el");
+            child.textContent = "initial";
+            root.appendChild(child);
+
+            let bubbled = 0;
+            root.addEventListener("click", (ev) => {
+                if (ev.type === "click") {
+                    bubbled = bubbled + 1;
+                }
+            });
+            child.dispatchEvent("click");
+
+            const box = document.createElement("div");
+            box.innerHTML = "<p id='inner-p'>Hello</p>";
+            root.appendChild(box);
+
+            Promise.resolve("async-ok").then((val) => {
+                if (bubbled === 1) {
+                    child.textContent = val;
+                }
+            });
+        "#;
+        execute_js_on_dom(script, &mut dom);
+
+        let child_id = dom.get_element_by_id("child-el").unwrap();
+        assert_eq!(dom.text_content(child_id), "async-ok");
+
+        let inner_p = dom.get_element_by_id("inner-p").unwrap();
+        assert_eq!(dom.text_content(inner_p), "Hello");
+    }
 }

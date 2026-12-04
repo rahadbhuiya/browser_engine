@@ -8,21 +8,30 @@ pub enum Token {
     Minus,           // -
     Star,            // *
     Slash,           // /
+    Percent,         // %
     Equal,           // =
+    Arrow,           // =>
     EqualEqual,      // ==
     EqualEqualEqual, // ===
     NotEqual,        // !=
+    StrictNotEqual,  // !==
+    Bang,            // !
+    AndAnd,          // &&
+    OrOr,            // ||
     Less,            // <
     LessEqual,       // <=
     Greater,         // >
     GreaterEqual,    // >=
     Dot,             // .
     Comma,           // ,
+    Colon,           // :
     Semicolon,       // ;
     LParen,          // (
     RParen,          // )
     LBrace,          // {
     RBrace,          // }
+    LBracket,        // [
+    RBracket,        // ]
     Eof,
 }
 
@@ -124,8 +133,8 @@ impl<'a> JsLexer<'a> {
         }
         let word: String = self.chars[start..self.pos].iter().collect();
         match word.as_str() {
-            "var" | "let" | "const" | "function" | "if" | "else" | "while" | "return" | "true"
-            | "false" | "null" | "undefined" => Token::Keyword(word),
+            "var" | "let" | "const" | "function" | "if" | "else" | "while" | "for"
+            | "return" | "true" | "false" | "null" | "undefined" => Token::Keyword(word),
             _ => Token::Ident(word),
         }
     }
@@ -182,6 +191,7 @@ impl<'a> JsLexer<'a> {
             '-' => Some(Token::Minus),
             '*' => Some(Token::Star),
             '/' => Some(Token::Slash),
+            '%' => Some(Token::Percent),
             '=' => {
                 if self.peek() == Some('=') {
                     self.advance();
@@ -191,6 +201,9 @@ impl<'a> JsLexer<'a> {
                     } else {
                         Some(Token::EqualEqual)
                     }
+                } else if self.peek() == Some('>') {
+                    self.advance();
+                    Some(Token::Arrow)
                 } else {
                     Some(Token::Equal)
                 }
@@ -198,7 +211,28 @@ impl<'a> JsLexer<'a> {
             '!' => {
                 if self.peek() == Some('=') {
                     self.advance();
-                    Some(Token::NotEqual)
+                    if self.peek() == Some('=') {
+                        self.advance();
+                        Some(Token::StrictNotEqual)
+                    } else {
+                        Some(Token::NotEqual)
+                    }
+                } else {
+                    Some(Token::Bang)
+                }
+            }
+            '&' => {
+                if self.peek() == Some('&') {
+                    self.advance();
+                    Some(Token::AndAnd)
+                } else {
+                    None
+                }
+            }
+            '|' => {
+                if self.peek() == Some('|') {
+                    self.advance();
+                    Some(Token::OrOr)
                 } else {
                     None
                 }
@@ -221,11 +255,14 @@ impl<'a> JsLexer<'a> {
             }
             '.' => Some(Token::Dot),
             ',' => Some(Token::Comma),
+            ':' => Some(Token::Colon),
             ';' => Some(Token::Semicolon),
             '(' => Some(Token::LParen),
             ')' => Some(Token::RParen),
             '{' => Some(Token::LBrace),
             '}' => Some(Token::RBrace),
+            '[' => Some(Token::LBracket),
+            ']' => Some(Token::RBracket),
             _ => None,
         }
     }
