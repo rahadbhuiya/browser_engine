@@ -159,7 +159,32 @@ page rendering works, to keep motivation and momentum.
   - Properly hides mobile menus and off-canvas drawers until toggled by user click.
 
 
-All **130 unit tests** are passing cleanly with 100% test suite success!
+All **132 unit tests** are passing cleanly with 100% test suite success!
+
+---
+
+### Milestone #7 (v0.8.0) — Universal JS Core & Dynamic DOM Bridge (in progress)
+*Focus: Standard ECMAScript runtime & Web DOM APIs so modern vanilla JS and SPA frameworks run on one unified engine*
+
+- [x] **Phase 7.1: Closures, Arrows, Arrays, Objects, Promises & Core DOM Mutation**
+  - Lexer, AST, Parser & VM support for lexical closures, arrow functions (`=>`), `for` loops, logical operators (`&&`, `||`, `!`), arrays (`.push`, `.pop`, `.map`, `.filter`, `.forEach`), objects, and `Promise` + microtask queue (`Promise.resolve`, `Promise.reject`, `.then`, `.catch`).
+  - Standard DOM creation and mutation: `document.createElement`, `createTextNode`, `appendChild`, `removeChild`, `insertBefore`, `textContent`, `innerHTML`, and bubbling `addEventListener` / `dispatchEvent`.
+- [ ] **Phase 7.2: Modern JS Language Completeness**
+  - `class` / `extends` / `super`, `try` / `catch` / `finally` / `throw`, `async` / `await`, destructuring, spread/rest (`...`), `Map` / `Set`, and ES Modules (`import` / `export`).
+- [ ] **Phase 7.3: Live Web APIs & Reactive Re-render Loop**
+  - Promise-returning `fetch()`, `requestAnimationFrame()`, `getComputedStyle()`, `localStorage`, `history.pushState()`, and automatic dirty-subtree re-layout/repaint on DOM mutations.
+
+---
+
+### Milestone #8 (v0.9.0) — High-Speed JS Engine (NaN-Boxing, Inline Caching & Baseline JIT) (planned)
+*Focus: V8-class execution speed from scratch in pure Rust*
+
+- [ ] **Phase 8.1: 64-bit NaN-Boxed Value Representation**
+  - Compact 8-byte `JsValue` representation to eliminate enum overhead and reduce cache misses in hot loops.
+- [ ] **Phase 8.2: Hidden Classes (Shapes) & Inline Caching (IC)**
+  - `O(1)` object property offset lookups via shape transitions and inline caches.
+- [ ] **Phase 8.3: x86_64 Baseline JIT Compiler**
+  - Native machine-code emission for hot functions and numeric/property-access loops, plus incremental dirty-subtree text shaping.
 
 
 
