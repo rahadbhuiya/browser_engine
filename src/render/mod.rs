@@ -5,6 +5,7 @@ use wgpu_glyph::{ab_glyph, GlyphBrush, GlyphBrushBuilder, Section, Text};
 use winit::window::Window;
 
 pub mod image_decoder;
+pub mod svg;
 pub use image_decoder::{DecodedImage, ImageCache};
 
 use crate::paint::{Color, PaintCommand};

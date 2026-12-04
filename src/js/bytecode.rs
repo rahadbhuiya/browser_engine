@@ -8,6 +8,11 @@ pub enum Value {
     Number(f32),
     String(String),
     NativeFn(String),
+    DomNode(usize),
+    NodeList(Vec<usize>),
+    ClassList(usize),
+    BoundMethod { method: String, node_id: usize },
+    MediaQueryList { matches: bool, media: String },
 }
 
 impl std::fmt::Display for Value {
@@ -19,6 +24,13 @@ impl std::fmt::Display for Value {
             Value::Number(n) => write!(f, "{}", n),
             Value::String(s) => write!(f, "{}", s),
             Value::NativeFn(name) => write!(f, "[native function {}]", name),
+            Value::DomNode(id) => write!(f, "[Element #{}]", id),
+            Value::NodeList(ids) => write!(f, "[NodeList({})]", ids.len()),
+            Value::ClassList(id) => write!(f, "[DOMTokenList #{}]", id),
+            Value::BoundMethod { method, .. } => write!(f, "[native method {}]", method),
+            Value::MediaQueryList { matches, media } => {
+                write!(f, "MediaQueryList(media={}, matches={})", media, matches)
+            }
         }
     }
 }

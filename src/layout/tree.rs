@@ -146,6 +146,17 @@ fn is_display_none(dom: &Dom, node_idx: usize, styles: &HashMap<usize, ComputedS
     if is_non_rendered_tag(dom, node_idx) {
         return true;
     }
+    if let NodeType::Element(el) = &dom.nodes[node_idx].node_type {
+        if el.get_attribute("hidden").is_some()
+            || el.get_attribute("aria-hidden") == Some("true")
+            || el
+                .classes
+                .iter()
+                .any(|c| c == "d-none" || c == "hidden" || c == "is-hidden")
+        {
+            return true;
+        }
+    }
     styles
         .get(&node_idx)
         .and_then(|s| s.get("display"))
@@ -209,44 +220,60 @@ pub fn build_layout_tree(
                 width,
                 height,
             });
+        } else if el.tag.eq_ignore_ascii_case("svg") {
+            let (w, h, _, _, _, _) = crate::render::svg::parse_svg_dimensions(el);
+            layout_box.image_data = Some(ImageBoxData {
+                src: format!("svg://{}", node_idx),
+                alt: String::new(),
+                width: Some(w as f32),
+                height: Some(h as f32),
+            });
         }
     }
 
+    let is_svg_self = matches!(
+        &dom.nodes[node_idx].node_type,
+        NodeType::Element(el) if el.tag.eq_ignore_ascii_case("svg")
+    );
     let mut pending_inline = String::new();
 
-    for &child_idx in &dom.nodes[node_idx].children {
-        match &dom.nodes[child_idx].node_type {
-            NodeType::Text(t) => {
-                if !t.trim().is_empty() {
-                    pending_inline.push_str(t);
-                }
-            }
-            NodeType::Element(el) => {
-                if is_display_none(dom, child_idx, styles) {
-                    continue;
-                }
-                if is_block_level(dom, child_idx, styles) {
-                    flush_inline_run(&mut pending_inline, &mut layout_box);
-                    if let Some(child_box) = build_layout_tree(dom, styles, child_idx) {
-                        layout_box.children.push(child_box);
+    if !is_svg_self {
+        for &child_idx in &dom.nodes[node_idx].children {
+            match &dom.nodes[child_idx].node_type {
+                NodeType::Text(t) => {
+                    if !t.trim().is_empty() {
+                        pending_inline.push_str(t);
                     }
-                } else if el.tag.eq_ignore_ascii_case("a") {
-                    flush_inline_run(&mut pending_inline, &mut layout_box);
-                    let mut link_text = String::new();
-                    collect_inline_text(dom, child_idx, &mut link_text);
-                    let href = el.get_attribute("href").unwrap_or("").to_string();
-                    let link_box = LayoutBox::new_inline_link(link_text, href);
-                    layout_box.children.push(link_box);
-                } else if el.tag.eq_ignore_ascii_case("img") {
-                    flush_inline_run(&mut pending_inline, &mut layout_box);
-                    if let Some(img_box) = build_layout_tree(dom, styles, child_idx) {
-                        layout_box.children.push(img_box);
-                    }
-                } else {
-                    collect_inline_text(dom, child_idx, &mut pending_inline);
                 }
+                NodeType::Element(el) => {
+                    if is_display_none(dom, child_idx, styles) {
+                        continue;
+                    }
+                    if is_block_level(dom, child_idx, styles) {
+                        flush_inline_run(&mut pending_inline, &mut layout_box);
+                        if let Some(child_box) = build_layout_tree(dom, styles, child_idx) {
+                            layout_box.children.push(child_box);
+                        }
+                    } else if el.tag.eq_ignore_ascii_case("a") {
+                        flush_inline_run(&mut pending_inline, &mut layout_box);
+                        let mut link_text = String::new();
+                        collect_inline_text(dom, child_idx, &mut link_text);
+                        let href = el.get_attribute("href").unwrap_or("").to_string();
+                        let link_box = LayoutBox::new_inline_link(link_text, href);
+                        layout_box.children.push(link_box);
+                    } else if el.tag.eq_ignore_ascii_case("img")
+                        || el.tag.eq_ignore_ascii_case("svg")
+                    {
+                        flush_inline_run(&mut pending_inline, &mut layout_box);
+                        if let Some(img_box) = build_layout_tree(dom, styles, child_idx) {
+                            layout_box.children.push(img_box);
+                        }
+                    } else {
+                        collect_inline_text(dom, child_idx, &mut pending_inline);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     flush_inline_run(&mut pending_inline, &mut layout_box);

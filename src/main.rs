@@ -642,14 +642,27 @@ fn main() {
                             );
                             paint_commands.extend(chrome_commands);
 
-                            // Queue any un-cached images for asynchronous fetch
+                            // Rasterize inline <svg> nodes or queue remote image fetches
                             for cmd in &paint_commands {
                                 if let paint::PaintCommand::DrawImage { src, .. } = cmd {
                                     if !image_pipeline.is_cached(src) {
-                                        let win = state.window.clone();
-                                        image_pipeline.queue_fetch(src, move || {
-                                            win.request_redraw();
-                                        });
+                                        if let Some(id_str) = src.strip_prefix("svg://") {
+                                            if let Ok(svg_id) = id_str.parse::<usize>() {
+                                                if let Some(decoded) = render::svg::rasterize_dom_svg(
+                                                    &tab_manager.active_tab().dom,
+                                                    svg_id,
+                                                ) {
+                                                    if let Ok(mut cache) = image_pipeline.cache.lock() {
+                                                        cache.insert(src, decoded);
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            let win = state.window.clone();
+                                            image_pipeline.queue_fetch(src, move || {
+                                                win.request_redraw();
+                                            });
+                                        }
                                     }
                                 }
                             }

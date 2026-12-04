@@ -126,4 +126,89 @@ mod tests {
         }
         assert!(found);
     }
+
+    #[test]
+    fn test_svg_rasterizer_shapes_and_paths() {
+        let svg = r##"<svg width="32" height="32" viewBox="0 0 32 32">
+            <rect x="2" y="2" width="28" height="28" fill="#1e293b" />
+            <g transform="translate(2, 2)">
+                <circle cx="14" cy="14" r="8" fill="#22c55e" />
+                <polygon points="14,4 22,20 6,20" fill="#ffffff" />
+            </g>
+            <path d="M 4 28 Q 16 18 28 28 L 28 30 Z" fill="#3b82f6" />
+        </svg>"##;
+
+        let mut cache = crate::render::ImageCache::new();
+        let img = cache
+            .load_from_memory("https://example.com/icon.svg", svg.as_bytes())
+            .expect("SVG should rasterize cleanly");
+        assert_eq!(img.width, 32);
+        assert_eq!(img.height, 32);
+        assert_eq!(img.rgba.len(), 32 * 32 * 4);
+        assert!(img.rgba.iter().any(|&a| a > 0));
+    }
+
+    #[test]
+    fn test_dom_query_classlist_attributes_and_match_media() {
+        let html = r#"<html><body>
+            <div id="app" class="shell">
+                <button class="btn primary">Menu</button>
+                <button class="btn">Close</button>
+            </div>
+        </body></html>"#;
+        let mut dom = build_dom(Tokenizer::new(html).tokenize());
+
+        let script = r#"
+            var app = document.getElementById("app");
+            app.classList.add("hydrated");
+            app.setAttribute("data-theme", "dark");
+
+            var primaryBtn = document.querySelector(".primary");
+            primaryBtn.classList.toggle("active");
+            primaryBtn.classList.remove("btn");
+
+            var buttons = document.querySelectorAll("button");
+            var mqDesktop = window.matchMedia("(min-width: 768px)");
+            if (mqDesktop.matches) {
+                app.classList.add("desktop");
+            }
+        "#;
+        execute_js_on_dom(script, &mut dom);
+
+        let app_id = dom.get_element_by_id("app").unwrap();
+        assert!(dom_bindings::dom_class_contains(&dom, app_id, "hydrated"));
+        assert!(dom_bindings::dom_class_contains(&dom, app_id, "desktop"));
+        if let NodeType::Element(el) = &dom.nodes[app_id].node_type {
+            assert_eq!(el.get_attribute("data-theme"), Some("dark"));
+        } else {
+            panic!("Expected element");
+        }
+
+        let btn_id = dom_bindings::query_selector_first(&dom, ".primary").unwrap();
+        assert!(dom_bindings::dom_class_contains(&dom, btn_id, "active"));
+        assert!(!dom_bindings::dom_class_contains(&dom, btn_id, "btn"));
+    }
+
+    #[test]
+    fn test_navigation_menu_hydration_and_toggle() {
+        let html = r#"<html><body>
+            <nav class="js-header-menu">Mobile Nav</nav>
+            <div class="vector-dropdown-content">Wiki Tools</div>
+        </body></html>"#;
+        let mut dom = build_dom(Tokenizer::new(html).tokenize());
+
+        dom_bindings::hydrate_navigation_menus(&mut dom, 1280.0);
+        let nav_id = dom_bindings::query_selector_first(&dom, ".js-header-menu").unwrap();
+        let wiki_id = dom_bindings::query_selector_first(&dom, ".vector-dropdown-content").unwrap();
+        assert!(dom_bindings::dom_class_contains(&dom, nav_id, "d-none"));
+        assert!(dom_bindings::dom_class_contains(&dom, wiki_id, "d-none"));
+
+        let opened = dom_bindings::toggle_navigation_drawer(&mut dom, ".js-header-menu");
+        assert!(opened);
+        assert!(!dom_bindings::dom_class_contains(&dom, nav_id, "d-none"));
+
+        let closed = dom_bindings::toggle_navigation_drawer(&mut dom, ".js-header-menu");
+        assert!(!closed);
+        assert!(dom_bindings::dom_class_contains(&dom, nav_id, "d-none"));
+    }
 }

@@ -73,7 +73,46 @@ impl VM {
                 OpCode::GetMember(prop) => {
                     let obj_val = self.pop();
                     let res = match obj_val {
+                        Value::String(s) if s == "__document__" => {
+                            Value::NativeFn(format!("document.{}", prop))
+                        }
+                        Value::String(s) if s == "__window__" => {
+                            Value::NativeFn(format!("window.{}", prop))
+                        }
                         Value::String(s) if prop == "length" => Value::Number(s.len() as f32),
+                        Value::NodeList(ids) if prop == "length" => Value::Number(ids.len() as f32),
+                        Value::DomNode(id) if prop == "classList" => Value::ClassList(id),
+                        Value::DomNode(id)
+                            if matches!(
+                                prop.as_str(),
+                                "setAttribute"
+                                    | "getAttribute"
+                                    | "removeAttribute"
+                                    | "addEventListener"
+                            ) =>
+                        {
+                            Value::BoundMethod {
+                                method: format!("el.{}", prop),
+                                node_id: id,
+                            }
+                        }
+                        Value::ClassList(id)
+                            if matches!(
+                                prop.as_str(),
+                                "add" | "remove" | "toggle" | "contains"
+                            ) =>
+                        {
+                            Value::BoundMethod {
+                                method: format!("classList.{}", prop),
+                                node_id: id,
+                            }
+                        }
+                        Value::MediaQueryList { matches, .. } if prop == "matches" => {
+                            Value::Boolean(matches)
+                        }
+                        Value::MediaQueryList { media, .. } if prop == "media" => {
+                            Value::String(media)
+                        }
                         _ => Value::Undefined,
                     };
                     self.push(res);
@@ -172,15 +211,29 @@ impl VM {
                     }
                     args.reverse();
 
-                    if let Value::NativeFn(name) = callee {
-                        if let Some(handler) = self.native_fns.get(&name).cloned() {
-                            let res = handler(self, &args);
-                            self.push(res);
-                        } else {
+                    match callee {
+                        Value::NativeFn(name) => {
+                            if let Some(handler) = self.native_fns.get(&name).cloned() {
+                                let res = handler(self, &args);
+                                self.push(res);
+                            } else {
+                                self.push(Value::Undefined);
+                            }
+                        }
+                        Value::BoundMethod { method, node_id } => {
+                            if let Some(handler) = self.native_fns.get(&method).cloned() {
+                                let mut full_args = Vec::with_capacity(args.len() + 1);
+                                full_args.push(Value::DomNode(node_id));
+                                full_args.extend(args);
+                                let res = handler(self, &full_args);
+                                self.push(res);
+                            } else {
+                                self.push(Value::Undefined);
+                            }
+                        }
+                        _ => {
                             self.push(Value::Undefined);
                         }
-                    } else {
-                        self.push(Value::Undefined);
                     }
                 }
                 OpCode::Return => {
