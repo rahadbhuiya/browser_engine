@@ -102,6 +102,56 @@ pub fn parse_color(val: &str) -> Option<Color> {
     None
 }
 
+/// Built-in vector icons, rasterised on the GPU from signed-distance functions
+/// (see `render/shader.wgsl`). Each lives on a 24x24 design grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Back,
+    Forward,
+    Reload,
+    Close,
+    Plus,
+    Star,
+    StarFilled,
+    Shield,
+    ShieldCheck,
+    Lock,
+    Info,
+    More,
+    Search,
+    Code,
+    Clock,
+    Globe,
+    Check,
+    Gear,
+}
+
+impl Icon {
+    /// Shape id understood by the shader (`kind >= 10` is an icon).
+    pub fn shader_id(self) -> f32 {
+        match self {
+            Icon::Back => 10.0,
+            Icon::Forward => 11.0,
+            Icon::Reload => 12.0,
+            Icon::Close => 13.0,
+            Icon::Plus => 14.0,
+            Icon::Star => 15.0,
+            Icon::StarFilled => 16.0,
+            Icon::Shield => 17.0,
+            Icon::ShieldCheck => 18.0,
+            Icon::Lock => 19.0,
+            Icon::Info => 20.0,
+            Icon::More => 21.0,
+            Icon::Search => 22.0,
+            Icon::Code => 23.0,
+            Icon::Clock => 24.0,
+            Icon::Globe => 25.0,
+            Icon::Check => 26.0,
+            Icon::Gear => 27.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PaintCommand {
     DrawRect {
@@ -123,6 +173,43 @@ pub enum PaintCommand {
         alt: String,
         is_fixed: bool,
     },
+    /// Anti-aliased rounded-rectangle outline drawn inside `rect`.
+    DrawBorder {
+        rect: Rect,
+        color: Color,
+        border_radius: f32,
+        width: f32,
+        is_fixed: bool,
+    },
+    /// Soft drop shadow cast by a rounded rectangle.
+    DrawShadow {
+        rect: Rect,
+        color: Color,
+        border_radius: f32,
+        blur: f32,
+        is_fixed: bool,
+    },
+    /// Vector icon stretched to `rect` (use a square rect).
+    DrawIcon {
+        icon: Icon,
+        rect: Rect,
+        color: Color,
+        stroke: f32,
+        is_fixed: bool,
+    },
+    /// UI label. Unlike `DrawText` it uses the UI typeface, can be bold, and is
+    /// vertically centred on `rect` (x is the left edge of the text).
+    DrawLabel {
+        text: String,
+        rect: Rect,
+        color: Color,
+        font_size: f32,
+        bold: bool,
+        is_fixed: bool,
+    },
+    /// Everything after this marker is drawn in a second pass on top of all
+    /// earlier rectangles *and* text (browser chrome, menus, popups).
+    BeginOverlay,
 }
 
 #[derive(Clone)]

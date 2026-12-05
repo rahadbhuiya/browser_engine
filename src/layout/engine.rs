@@ -74,12 +74,25 @@ fn edge_sizes(
     let Some(style) = style else { return edges };
 
     if let Some(shorthand) = style.get(prefix) {
-        let v = parse_length(shorthand, containing_width);
-        edges = super::box_model::EdgeSizes {
-            top: v,
-            right: v,
-            bottom: v,
-            left: v,
+        // CSS 1-4 value syntax: [all] | [v h] | [top h bottom] | [top right bottom left].
+        // `auto` counts as 0 here (auto-centering is resolved separately).
+        let vals: Vec<f32> = shorthand
+            .split_whitespace()
+            .take(4)
+            .map(|p| {
+                if p == "auto" {
+                    0.0
+                } else {
+                    parse_length(p, containing_width)
+                }
+            })
+            .collect();
+        edges = match vals.as_slice() {
+            [] => edges,
+            [a] => super::box_model::EdgeSizes { top: *a, right: *a, bottom: *a, left: *a },
+            [v, h] => super::box_model::EdgeSizes { top: *v, right: *h, bottom: *v, left: *h },
+            [t, h, b] => super::box_model::EdgeSizes { top: *t, right: *h, bottom: *b, left: *h },
+            [t, r, b, l, ..] => super::box_model::EdgeSizes { top: *t, right: *r, bottom: *b, left: *l },
         };
     }
     if let Some(v) = style.get(&format!("{prefix}-top")) {
@@ -518,8 +531,8 @@ fn layout_grid_children(
             cell_y += row_heights[r] + row_gap;
         }
 
-        child.dimensions.content.x = cell_x + child.dimensions.margin.left;
-        child.dimensions.content.y = cell_y + child.dimensions.margin.top;
+        place_x(child, cell_x + child.dimensions.margin.left);
+        place_y(child, cell_y + child.dimensions.margin.top);
     }
 
     let total_row_gaps = if num_rows > 1 {
@@ -528,6 +541,32 @@ fn layout_grid_children(
         0.0
     };
     row_heights.iter().sum::<f32>() + total_row_gaps
+}
+
+/// Moves a laid-out box *and everything inside it*. Grid/flex first lay a child out
+/// at a probe origin, then place it; without shifting the descendants too, the
+/// child's contents would stay stuck at the probe origin.
+fn shift_subtree(lb: &mut LayoutBox, dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    for child in &mut lb.children {
+        child.dimensions.content.x += dx;
+        child.dimensions.content.y += dy;
+        shift_subtree(child, dx, dy);
+    }
+}
+
+fn place_x(child: &mut LayoutBox, x: f32) {
+    let dx = x - child.dimensions.content.x;
+    child.dimensions.content.x = x;
+    shift_subtree(child, dx, 0.0);
+}
+
+fn place_y(child: &mut LayoutBox, y: f32) {
+    let dy = y - child.dimensions.content.y;
+    child.dimensions.content.y = y;
+    shift_subtree(child, 0.0, dy);
 }
 
 fn child_prop(
@@ -689,7 +728,7 @@ fn layout_flex_children(
             let mut current_x = lb.dimensions.content.x + start_x;
             for &idx in line_indices {
                 let child = &mut lb.children[idx];
-                child.dimensions.content.x = current_x + child.dimensions.margin.left;
+                place_x(child, current_x + child.dimensions.margin.left);
 
                 let child_h = child.dimensions.margin_box().height;
                 let align =
@@ -700,7 +739,7 @@ fn layout_flex_children(
                     _ => 0.0,
                 };
 
-                child.dimensions.content.y = current_y + align_offset + child.dimensions.margin.top;
+                place_y(child, current_y + align_offset + child.dimensions.margin.top);
                 current_x += child.dimensions.margin_box().width + col_gap + extra_gap;
             }
 
@@ -722,9 +761,9 @@ fn layout_flex_children(
                 _ => 0.0,
             };
 
-            child.dimensions.content.x =
-                lb.dimensions.content.x + align_offset + child.dimensions.margin.left;
-            child.dimensions.content.y = cursor_y + child.dimensions.margin.top;
+            let new_x = lb.dimensions.content.x + align_offset + child.dimensions.margin.left;
+            place_x(child, new_x);
+            place_y(child, cursor_y + child.dimensions.margin.top);
             cursor_y += child.dimensions.margin_box().height + row_gap;
         }
         if !lb.children.is_empty() {
@@ -761,4 +800,36 @@ fn layout_anonymous_text(
     let text = lb.text_content.as_deref().unwrap_or("");
     let lines = wrap_text(text, containing_block.content.width, char_width);
     lb.dimensions.content.height = (lines.len() as f32 * line_height).max(line_height);
+}
+
+
+#[cfg(test)]
+mod edge_shorthand_tests {
+    use super::*;
+
+    fn style(pairs: &[(&str, &str)]) -> ComputedStyle {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn padding_and_margin_shorthand_follow_css_value_counts() {
+        let s = style(&[("padding", "15px 26px"), ("margin", "1px 2px 3px 4px")]);
+        let p = edge_sizes(Some(&s), "padding", 800.0);
+        assert_eq!((p.top, p.right, p.bottom, p.left), (15.0, 26.0, 15.0, 26.0));
+        let m = edge_sizes(Some(&s), "margin", 800.0);
+        assert_eq!((m.top, m.right, m.bottom, m.left), (1.0, 2.0, 3.0, 4.0));
+        let three = style(&[("padding", "1px 2px 3px")]);
+        let t = edge_sizes(Some(&three), "padding", 800.0);
+        assert_eq!((t.top, t.right, t.bottom, t.left), (1.0, 2.0, 3.0, 2.0));
+        let auto = style(&[("margin", "0 auto")]);
+        let a = edge_sizes(Some(&auto), "margin", 800.0);
+        assert_eq!((a.top, a.right, a.bottom, a.left), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn longhand_overrides_shorthand() {
+        let s = style(&[("padding", "4px 8px"), ("padding-left", "20px")]);
+        let p = edge_sizes(Some(&s), "padding", 800.0);
+        assert_eq!((p.top, p.right, p.left), (4.0, 8.0, 20.0));
+    }
 }

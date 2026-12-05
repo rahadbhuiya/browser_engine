@@ -15,11 +15,23 @@ The engine does not rely on Chromium, WebKit, or Gecko internals. It implements 
 ---
 
 <p align="center">
-  <img src="docs/assets/browser_preview.png" alt="Kestrel Browser Engine Shell & Renderer Preview" width="850">
+  <img src="docs/screenshots/kestrel_new_tab.png" alt="Kestrel New Tab UI" width="850">
 </p>
 <p align="center">
-  <em>Live standalone Kestrel browser shell: wgpu GPU compositor, custom HTML layout, Omnibox, and multi-tab manager running on Windows.</em>
+  <em>Kestrel New Tab UI: dark wgpu GPU compositor, adaptive tab strip, omnibox, and quick-access bookmarks.</em>
 </p>
+
+<details>
+<summary>More Screenshots (Omnibox Autocomplete &amp; Live HTTPS Rendering)</summary>
+
+<p align="center">
+  <img src="docs/screenshots/kestrel_omnibox.png" alt="Kestrel Omnibox Autocomplete" width="850">
+</p>
+<p align="center">
+  <img src="docs/screenshots/kestrel_live_site.png" alt="Kestrel Live HTTPS Site Rendering (exploidus.com)" width="850">
+</p>
+
+</details>
 
 ---
 

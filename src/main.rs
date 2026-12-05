@@ -197,6 +197,31 @@ fn navigate_tab(
     window.request_redraw();
 }
 
+/// Mirrors the active tab into the OS window title and the omnibox text.
+fn sync_tab_ui(
+    tab_manager: &ui::TabManager,
+    address_bar: &mut ui::AddressBar,
+    window: &std::sync::Arc<winit::window::Window>,
+) {
+    let tab = tab_manager.active_tab();
+    address_bar.set_text(&tab.url);
+    window.set_title(&format!("{} - Kestrel", tab.title));
+    window.request_redraw();
+}
+
+/// Focuses the omnibox the way browsers do: a blank tab starts empty, anything
+/// else starts with the full address selected so typing replaces it.
+fn focus_omnibox(address_bar: &mut ui::AddressBar, url: &str) {
+    if matches!(url.trim(), "kestrel://newtab" | "about:blank" | "") {
+        address_bar.url_text.clear();
+        address_bar.is_focused = true;
+        address_bar.select_all = false;
+    } else {
+        address_bar.url_text = url.to_string();
+        address_bar.focus_select_all();
+    }
+}
+
 #[cfg(not(test))]
 fn main() {
     println!("=== Kestrel Browser (Exploidus) ===");
@@ -207,14 +232,16 @@ fn main() {
         event::{Event, MouseScrollDelta, WindowEvent},
         event_loop::EventLoop,
         keyboard::{Key, NamedKey},
-        window::WindowBuilder,
+        window::{CursorIcon, WindowBuilder},
     };
 
     let event_loop = EventLoop::new().unwrap();
     let window = Arc::new(
         WindowBuilder::new()
             .with_title("Kestrel")
-            .with_inner_size(winit::dpi::PhysicalSize::new(1024, 720))
+            .with_inner_size(winit::dpi::LogicalSize::new(1180.0, 760.0))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(640.0, 420.0))
+            .with_theme(Some(winit::window::Theme::Dark))
             .build(&event_loop)
             .unwrap(),
     );
@@ -239,6 +266,32 @@ fn main() {
     let mut current_layout_root: Option<layout::LayoutBox> = None;
     // Total rendered document height in pixels (updated each RedrawRequested).
     let mut document_height: f32 = 0.0;
+    let mut chrome = ui::ChromeState::default();
+
+    // Syncs interaction state from the address bar, then computes chrome geometry.
+    // Painting and hit-testing both go through this so they always agree.
+    macro_rules! chrome_layout {
+        () => {{
+            chrome.omnibox_focused = address_bar.is_focused;
+            chrome.select_all = address_bar.select_all;
+            chrome.suggestions = if address_bar.is_focused {
+                address_bar.suggestion_items()
+            } else {
+                Vec::new()
+            };
+            if chrome.suggestion_index >= chrome.suggestions.len() {
+                chrome.suggestion_index = 0;
+            }
+            ui::ChromeLayout::compute(
+                state.size.width as f32,
+                state.window.scale_factor() as f32,
+                &tab_manager,
+                &bookmark_manager,
+                &chrome,
+                tracker_blocker.total_blocked(),
+            )
+        }};
+    }
 
     event_loop.run(move |event, elwt| {
         match event {
@@ -264,6 +317,38 @@ fn main() {
                     }
                     WindowEvent::CursorMoved { position, .. } => {
                         mouse_pos = (position.x as f32, position.y as f32);
+                        let (mx, my) = mouse_pos;
+                        let layout = chrome_layout!();
+                        let hit = if context_menu.is_visible {
+                            ui::ChromeClick::None
+                        } else {
+                            ui::hit_test_chrome(mx, my, &layout, &bookmark_manager)
+                        };
+
+                        let over_link = !context_menu.is_visible
+                            && hit == ui::ChromeClick::None
+                            && my > layout.total_h
+                            && current_layout_root.as_ref().map_or(false, |l| {
+                                l.hit_test_link(mx, (my - layout.total_h) + tab_manager.active_tab().scroll_y).is_some()
+                            });
+                        state.window.set_cursor_icon(if hit == ui::ChromeClick::Omnibox {
+                            CursorIcon::Text
+                        } else if over_link || ui::is_clickable(&hit) {
+                            CursorIcon::Pointer
+                        } else {
+                            CursorIcon::Default
+                        });
+
+                        if hit != chrome.hover || context_menu.is_visible {
+                            chrome.hover = hit;
+                            state.window.request_redraw();
+                        }
+                    }
+                    WindowEvent::CursorLeft { .. } => {
+                        if chrome.hover != ui::ChromeClick::None {
+                            chrome.hover = ui::ChromeClick::None;
+                            state.window.request_redraw();
+                        }
                     }
                     WindowEvent::MouseWheel { delta, .. } => {
                         // Convert raw wheel delta to pixels.
@@ -273,7 +358,8 @@ fn main() {
                             MouseScrollDelta::LineDelta(_, rows) => rows * 40.0,
                             MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
                         };
-                        let viewport_h = state.size.height as f32;
+                        let layout = chrome_layout!();
+                        let viewport_h = (state.size.height as f32 - layout.total_h).max(100.0);
                         let max_scroll = (document_height - viewport_h).max(0.0);
                         tab_manager.active_tab_mut().apply_wheel_delta(delta_y, max_scroll);
                         state.window.request_redraw();
@@ -281,12 +367,21 @@ fn main() {
                     WindowEvent::MouseInput { state: element_state, button, .. } => {
                         if element_state == winit::event::ElementState::Pressed {
                             let (mx, my) = mouse_pos;
+                            let scale = state.window.scale_factor() as f32;
                             if button == winit::event::MouseButton::Right {
-                                context_menu.show(mx, my);
+                                chrome.menu_open = false;
+                                if address_bar.is_focused {
+                                    let url = tab_manager.active_tab().url.clone();
+                                    address_bar.set_text(&url);
+                                }
+                                let (w, h) = context_menu.size(scale);
+                                let cx = mx.min(state.size.width as f32 - w - 6.0).max(0.0);
+                                let cy = my.min(state.size.height as f32 - h - 6.0).max(0.0);
+                                context_menu.show(cx, cy);
                                 state.window.request_redraw();
                             } else if button == winit::event::MouseButton::Left {
                                 if context_menu.is_visible {
-                                    if let Some(item) = context_menu.get_item_at_click(mx, my) {
+                                    if let Some(item) = context_menu.get_item_at_click_scaled(mx, my, scale) {
                                         match item {
                                             "Back" => {
                                                 if let Some(prev) = tab_manager.active_tab_mut().history.go_back() {
@@ -316,28 +411,39 @@ fn main() {
                                     context_menu.hide();
                                     state.window.request_redraw();
                                 } else {
-                                    let viewport_width = state.size.width as f32;
-                                    let chrome_action = ui::hit_test_chrome(mx, my, viewport_width, &tab_manager, &bookmark_manager);
-                                    match chrome_action {
+                                    let layout = chrome_layout!();
+                                    let hit = ui::hit_test_chrome(mx, my, &layout, &bookmark_manager);
+
+                                    // Clicking away dismisses the menu and the omnibox.
+                                    if chrome.menu_open
+                                        && !matches!(hit, ui::ChromeClick::MenuItem(_) | ui::ChromeClick::MenuButton | ui::ChromeClick::Overlay)
+                                    {
+                                        chrome.menu_open = false;
+                                        state.window.request_redraw();
+                                    }
+                                    if address_bar.is_focused
+                                        && !matches!(hit, ui::ChromeClick::Omnibox | ui::ChromeClick::SecurityChip | ui::ChromeClick::Suggestion(_) | ui::ChromeClick::Overlay)
+                                    {
+                                        let url = tab_manager.active_tab().url.clone();
+                                        address_bar.set_text(&url);
+                                        state.window.request_redraw();
+                                    }
+
+                                    match hit {
                                         ui::ChromeClick::Tab(idx) => {
                                             tab_manager.switch_tab(idx);
-                                            address_bar.set_text(&tab_manager.active_tab().url);
-                                            state.window.set_title(&format!("{} - Kestrel", tab_manager.active_tab().title));
-                                            state.window.request_redraw();
+                                            sync_tab_ui(&tab_manager, &mut address_bar, &state.window);
                                         }
                                         ui::ChromeClick::CloseTab(close_idx) => {
                                             println!("Closing tab: {}", close_idx);
                                             tab_manager.close_tab(close_idx);
-                                            address_bar.set_text(&tab_manager.active_tab().url);
-                                            state.window.set_title(&format!("{} - Kestrel", tab_manager.active_tab().title));
-                                            state.window.request_redraw();
+                                            sync_tab_ui(&tab_manager, &mut address_bar, &state.window);
                                         }
                                         ui::ChromeClick::NewTab => {
                                             println!("Opening new tab");
                                             tab_manager.new_tab("New Tab", "kestrel://newtab");
-                                            address_bar.set_text(&tab_manager.active_tab().url);
-                                            state.window.set_title("New Tab - Kestrel");
-                                            state.window.request_redraw();
+                                            sync_tab_ui(&tab_manager, &mut address_bar, &state.window);
+                                            focus_omnibox(&mut address_bar, "kestrel://newtab");
                                         }
                                         ui::ChromeClick::Back => {
                                             if let Some(prev) = tab_manager.active_tab_mut().history.go_back() {
@@ -356,9 +462,18 @@ fn main() {
                                             println!("Reload button clicked: {}", current_url);
                                             navigate_tab(&mut tab_manager, &mut address_bar, &state.window, &current_url, false, &image_pipeline);
                                         }
-                                        ui::ChromeClick::Omnibox => {
-                                            address_bar.set_text("");
+                                        ui::ChromeClick::Omnibox | ui::ChromeClick::SecurityChip => {
+                                            if !address_bar.is_focused {
+                                                let url = tab_manager.active_tab().url.clone();
+                                                focus_omnibox(&mut address_bar, &url);
+                                            }
                                             state.window.request_redraw();
+                                        }
+                                        ui::ChromeClick::Suggestion(i) => {
+                                            if let Some(sg) = chrome.suggestions.get(i) {
+                                                let target = sg.target.clone();
+                                                navigate_tab(&mut tab_manager, &mut address_bar, &state.window, &target, true, &image_pipeline);
+                                            }
                                         }
                                         ui::ChromeClick::BookmarkToggle => {
                                             let active = tab_manager.active_tab();
@@ -381,15 +496,58 @@ fn main() {
                                             println!("Bookmark clicked: {}", target_url);
                                             navigate_tab(&mut tab_manager, &mut address_bar, &state.window, &target_url, true, &image_pipeline);
                                         }
+                                        ui::ChromeClick::MenuButton => {
+                                            chrome.menu_open = !chrome.menu_open;
+                                            state.window.request_redraw();
+                                        }
+                                        ui::ChromeClick::MenuItem(action) => {
+                                            chrome.menu_open = false;
+                                            match action {
+                                                ui::MenuAction::NewTab => {
+                                                    tab_manager.new_tab("New Tab", "kestrel://newtab");
+                                                    sync_tab_ui(&tab_manager, &mut address_bar, &state.window);
+                                                    focus_omnibox(&mut address_bar, "kestrel://newtab");
+                                                }
+                                                ui::MenuAction::Bookmarks => {
+                                                    navigate_tab(&mut tab_manager, &mut address_bar, &state.window, "kestrel://bookmarks", true, &image_pipeline);
+                                                }
+                                                ui::MenuAction::History => {
+                                                    navigate_tab(&mut tab_manager, &mut address_bar, &state.window, "kestrel://history", true, &image_pipeline);
+                                                }
+                                                ui::MenuAction::Settings => {
+                                                    navigate_tab(&mut tab_manager, &mut address_bar, &state.window, "kestrel://settings", true, &image_pipeline);
+                                                }
+                                                ui::MenuAction::About => {
+                                                    navigate_tab(&mut tab_manager, &mut address_bar, &state.window, "kestrel://about", true, &image_pipeline);
+                                                }
+                                                ui::MenuAction::Privacy => {
+                                                    privacy_dashboard.toggle();
+                                                }
+                                                ui::MenuAction::DevTools => {
+                                                    devtools.toggle();
+                                                }
+                                                ui::MenuAction::ToggleBookmarksBar => {
+                                                    chrome.show_bookmarks_bar = !chrome.show_bookmarks_bar;
+                                                }
+                                            }
+                                            state.window.request_redraw();
+                                        }
+                                        ui::ChromeClick::Overlay => {}
                                         ui::ChromeClick::None => {
-                                            if my > ui::TOTAL_CHROME_HEIGHT {
-                                                let content_y = (my - ui::TOTAL_CHROME_HEIGHT) + tab_manager.active_tab().scroll_y;
+                                            if my > layout.total_h {
+                                                let content_y = (my - layout.total_h) + tab_manager.active_tab().scroll_y;
                                                 if let Some(ref ltree) = current_layout_root {
                                                     if let Some(href) = ltree.hit_test_link(mx, content_y) {
-                                                        let current_base = tab_manager.active_tab().url.clone();
-                                                        let target_url = net::resolve_url(&current_base, href);
-                                                        println!("Hyperlink clicked: '{}' -> '{}'", href, target_url);
-                                                        navigate_tab(&mut tab_manager, &mut address_bar, &state.window, &target_url, true, &image_pipeline);
+                                                        if href == "kestrel://search" {
+                                                            // The New Tab search box simply focuses the omnibox.
+                                                            focus_omnibox(&mut address_bar, "kestrel://newtab");
+                                                            state.window.request_redraw();
+                                                        } else {
+                                                            let current_base = tab_manager.active_tab().url.clone();
+                                                            let target_url = net::resolve_url(&current_base, href);
+                                                            println!("Hyperlink clicked: '{}' -> '{}'", href, target_url);
+                                                            navigate_tab(&mut tab_manager, &mut address_bar, &state.window, &target_url, true, &image_pipeline);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -401,27 +559,41 @@ fn main() {
                     }
                     WindowEvent::KeyboardInput { event: key_event, .. } => {
                         if key_event.state == winit::event::ElementState::Pressed {
+                            let ctrl = modifiers_state.control_key();
+                            let alt = modifiers_state.alt_key();
                             match &key_event.logical_key {
                                 Key::Named(NamedKey::ArrowDown) => {
-                                    tab_manager.active_tab_mut().scroll_y += 25.0;
+                                    if address_bar.is_focused && !chrome.suggestions.is_empty() {
+                                        chrome.suggestion_index = (chrome.suggestion_index + 1) % chrome.suggestions.len();
+                                    } else {
+                                        tab_manager.active_tab_mut().scroll_y += 25.0;
+                                    }
                                     state.window.request_redraw();
                                 }
                                 Key::Named(NamedKey::ArrowUp) => {
-                                    let active = tab_manager.active_tab_mut();
-                                    active.scroll_y = (active.scroll_y - 25.0).max(0.0);
+                                    if address_bar.is_focused && !chrome.suggestions.is_empty() {
+                                        let n = chrome.suggestions.len();
+                                        chrome.suggestion_index = (chrome.suggestion_index + n - 1) % n;
+                                    } else {
+                                        let active = tab_manager.active_tab_mut();
+                                        active.scroll_y = (active.scroll_y - 25.0).max(0.0);
+                                    }
                                     state.window.request_redraw();
                                 }
                                 Key::Named(NamedKey::Backspace) => {
-                                    address_bar.backspace();
-                                    state.window.request_redraw();
+                                    if address_bar.is_focused {
+                                        address_bar.backspace();
+                                        chrome.suggestion_index = 0;
+                                        state.window.request_redraw();
+                                    }
                                 }
-                                Key::Named(NamedKey::ArrowLeft) => {
+                                Key::Named(NamedKey::ArrowLeft) if alt => {
                                     if let Some(prev_url) = tab_manager.active_tab_mut().history.go_back() {
                                         println!("Going back to: {}", prev_url);
                                         navigate_tab(&mut tab_manager, &mut address_bar, &state.window, &prev_url, false, &image_pipeline);
                                     }
                                 }
-                                Key::Named(NamedKey::ArrowRight) => {
+                                Key::Named(NamedKey::ArrowRight) if alt => {
                                     if let Some(next_url) = tab_manager.active_tab_mut().history.go_forward() {
                                         println!("Going forward to: {}", next_url);
                                         navigate_tab(&mut tab_manager, &mut address_bar, &state.window, &next_url, false, &image_pipeline);
@@ -433,12 +605,24 @@ fn main() {
                                     navigate_tab(&mut tab_manager, &mut address_bar, &state.window, &current_url, false, &image_pipeline);
                                 }
                                 Key::Named(NamedKey::Enter) => {
-                                    let target_url = address_bar.resolve_query();
-                                    println!("Fetching: {}", target_url);
-                                    navigate_tab(&mut tab_manager, &mut address_bar, &state.window, &target_url, true, &image_pipeline);
+                                    if address_bar.is_focused && !address_bar.url_text.trim().is_empty() {
+                                        let target_url = match chrome.suggestions.get(chrome.suggestion_index) {
+                                            Some(sg) => net::format_url_or_search_query(&sg.target),
+                                            None => address_bar.resolve_query(),
+                                        };
+                                        println!("Fetching: {}", target_url);
+                                        navigate_tab(&mut tab_manager, &mut address_bar, &state.window, &target_url, true, &image_pipeline);
+                                    }
                                 }
                                 Key::Named(NamedKey::Escape) => {
-                                    address_bar.set_text("");
+                                    if chrome.menu_open {
+                                        chrome.menu_open = false;
+                                    } else if context_menu.is_visible {
+                                        context_menu.hide();
+                                    } else if address_bar.is_focused {
+                                        let url = tab_manager.active_tab().url.clone();
+                                        address_bar.set_text(&url);
+                                    }
                                     state.window.request_redraw();
                                 }
                                 Key::Named(NamedKey::F12) => {
@@ -449,7 +633,7 @@ fn main() {
                                     println!("Active Title: {}", tab_manager.active_tab().title);
                                     state.window.request_redraw();
                                 }
-                                Key::Named(NamedKey::Tab) if modifiers_state.control_key() => {
+                                Key::Named(NamedKey::Tab) if ctrl => {
                                     if modifiers_state.shift_key() {
                                         tab_manager.cycle_backward();
                                         println!("Tab cycle backward (Ctrl+Shift+Tab) -> Tab #{}", tab_manager.active_index + 1);
@@ -457,15 +641,24 @@ fn main() {
                                         tab_manager.cycle_forward();
                                         println!("Tab cycle forward (Ctrl+Tab) -> Tab #{}", tab_manager.active_index + 1);
                                     }
-                                    address_bar.set_text(&tab_manager.active_tab().url);
-                                    state.window.set_title(&format!("{} - Kestrel", tab_manager.active_tab().title));
-                                    state.window.request_redraw();
+                                    sync_tab_ui(&tab_manager, &mut address_bar, &state.window);
                                 }
                                 Key::Named(NamedKey::Space) => {
-                                    address_bar.insert_char(' ');
+                                    if address_bar.is_focused {
+                                        address_bar.insert_char(' ');
+                                        chrome.suggestion_index = 0;
+                                    } else {
+                                        // Page-down like every other browser.
+                                        let layout = chrome_layout!();
+                                        let viewport_h = (state.size.height as f32 - layout.total_h).max(100.0);
+                                        let max_scroll = (document_height - viewport_h).max(0.0);
+                                        let step = viewport_h * 0.85 * if modifiers_state.shift_key() { -1.0 } else { 1.0 };
+                                        let tab = tab_manager.active_tab_mut();
+                                        tab.target_scroll_y = (tab.target_scroll_y + step).clamp(0.0, max_scroll);
+                                    }
                                     state.window.request_redraw();
                                 }
-                                Key::Character(ch_str) if modifiers_state.control_key() => {
+                                Key::Character(ch_str) if ctrl => {
                                     match ch_str.to_ascii_lowercase().as_str() {
                                         "r" => {
                                             let current_url = tab_manager.active_tab().url.clone();
@@ -475,15 +668,21 @@ fn main() {
                                         "t" => {
                                             println!("Opening new tab (Ctrl+T)");
                                             tab_manager.new_tab("New Tab", "kestrel://newtab");
-                                            address_bar.set_text(&tab_manager.active_tab().url);
-                                            state.window.set_title("New Tab - Kestrel");
-                                            state.window.request_redraw();
+                                            sync_tab_ui(&tab_manager, &mut address_bar, &state.window);
+                                            focus_omnibox(&mut address_bar, "kestrel://newtab");
                                         }
                                         "w" => {
                                             println!("Closing tab (Ctrl+W): #{}", tab_manager.active_index + 1);
                                             tab_manager.close_tab(tab_manager.active_index);
-                                            address_bar.set_text(&tab_manager.active_tab().url);
-                                            state.window.set_title(&format!("{} - Kestrel", tab_manager.active_tab().title));
+                                            sync_tab_ui(&tab_manager, &mut address_bar, &state.window);
+                                        }
+                                        "l" => {
+                                            let url = tab_manager.active_tab().url.clone();
+                                            focus_omnibox(&mut address_bar, &url);
+                                            state.window.request_redraw();
+                                        }
+                                        "b" if modifiers_state.shift_key() => {
+                                            chrome.show_bookmarks_bar = !chrome.show_bookmarks_bar;
                                             state.window.request_redraw();
                                         }
                                         "p" => {
@@ -498,33 +697,42 @@ fn main() {
                                             let _ = bookmark_manager.save_to_disk(&ui::BookmarkManager::default_storage_path());
                                             state.window.request_redraw();
                                         }
+                                        "+" | "=" => {
+                                            tab_manager.active_tab_mut().zoom_in();
+                                            println!("Zoom level: {:.0}%", tab_manager.active_tab().zoom_level * 100.0);
+                                            state.window.request_redraw();
+                                        }
+                                        "-" => {
+                                            tab_manager.active_tab_mut().zoom_out();
+                                            println!("Zoom level: {:.0}%", tab_manager.active_tab().zoom_level * 100.0);
+                                            state.window.request_redraw();
+                                        }
+                                        "0" => {
+                                            tab_manager.active_tab_mut().reset_zoom();
+                                            state.window.request_redraw();
+                                        }
                                         "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                                             if let Ok(num) = ch_str.parse::<usize>() {
                                                 if tab_manager.select_tab_by_number(num) {
                                                     println!("Jumped to tab #{} (Ctrl+{})", num, num);
-                                                    address_bar.set_text(&tab_manager.active_tab().url);
-                                                    state.window.set_title(&format!("{} - Kestrel", tab_manager.active_tab().title));
-                                                    state.window.request_redraw();
+                                                    sync_tab_ui(&tab_manager, &mut address_bar, &state.window);
                                                 }
                                             }
                                         }
                                         _ => {}
                                     }
                                 }
-                                Key::Character(ch_str) if ch_str == "+" || ch_str == "=" => {
-                                    tab_manager.active_tab_mut().zoom_in();
-                                    println!("Zoom level: {:.0}%", tab_manager.active_tab().zoom_level * 100.0);
-                                    state.window.request_redraw();
-                                }
-                                Key::Character(ch_str) if ch_str == "-" => {
-                                    tab_manager.active_tab_mut().zoom_out();
-                                    println!("Zoom level: {:.0}%", tab_manager.active_tab().zoom_level * 100.0);
-                                    state.window.request_redraw();
-                                }
-                                Key::Character(ch_str) => {
+                                Key::Character(ch_str) if !alt => {
+                                    // Typing anywhere starts a new omnibox entry, like a real browser.
+                                    if !address_bar.is_focused {
+                                        let url = tab_manager.active_tab().url.clone();
+                                        focus_omnibox(&mut address_bar, &url);
+                                        address_bar.select_all = true;
+                                    }
                                     for c in ch_str.chars() {
                                         address_bar.insert_char(c);
                                     }
+                                    chrome.suggestion_index = 0;
                                     state.window.request_redraw();
                                 }
                                 _ => {}
@@ -532,13 +740,15 @@ fn main() {
                         }
                     }
                     WindowEvent::RedrawRequested => {
+                        let layout = chrome_layout!();
+                        state.content_top = layout.total_h;
+                        let ui_scale = layout.scale;
                         let active_tab = tab_manager.active_tab();
                         let is_bookmarked = bookmark_manager.is_bookmarked(&active_tab.url);
                         let blocked_trackers = tracker_blocker.total_blocked();
                         let temp_content_dom = build_dom(Tokenizer::new(&active_tab.page_body).tokenize());
                         let devtools_html = devtools.render_html(&temp_content_dom, &active_tab.url);
                         let privacy_html = privacy_dashboard.render_html(&tracker_blocker, &active_tab.url);
-                        let context_menu_html = context_menu.render_html();
 
                         let html_doc = format!(
                             r#"
@@ -548,17 +758,15 @@ fn main() {
                                 </div>
                                 {}
                                 {}
-                                {}
                             </div>
                             "#,
                             active_tab.page_body,
                             privacy_html,
-                            context_menu_html,
                             devtools_html
                         );
 
                         let css_doc = r#"
-                            .page { width: 100%; margin: 0; padding: 0; background-color: #080b11; }
+                            .page { width: 100%; margin: 0; padding: 0; background-color: #101319; }
                             .tab-strip { background-color: #080b11; padding: 6px 12px 0 12px; border-bottom: 1px solid #1e2433; }
                             .navbar { background-color: #131824; padding: 8px 14px; border-bottom: 1px solid #1e2433; margin: 0; }
                             .nav-controls { margin-bottom: 6px; }
@@ -566,7 +774,7 @@ fn main() {
                             .nav-title { color: #818cf8; font-weight: bold; margin: 0; font-size: 13px; }
                             .address-input { background-color: #080c14; color: #38bdf8; font-size: 13px; font-weight: 500; padding: 7px 16px; margin: 4px 0 0 0; border-radius: 20px; border: 1px solid #2d3748; }
                             .bookmarks-bar { background-color: #0d121c; padding: 6px 16px; border-bottom: 1px solid #1a2230; font-size: 12px; }
-                            .content { width: 100%; min-height: 500px; background-color: #080b11; }
+                            .content { width: 100%; min-height: 500px; background-color: #101319; }
                             .card { padding: 20px; background-color: #111827; border-radius: 12px; border: 1px solid #1f2937; margin: 16px; }
                             p { color: #cbd5e1; font-size: 15px; margin: 6px 0; }
                             h2 { color: #f8fafc; margin: 4px 0; }
@@ -620,7 +828,7 @@ fn main() {
                             // Update document height, clamp scroll, and advance the
                             // smooth-scroll animation.
                             document_height = layout_root.total_document_height();
-                            let viewport_h = (state.size.height as f32 - ui::TOTAL_CHROME_HEIGHT).max(100.0);
+                            let viewport_h = (state.size.height as f32 - layout.total_h).max(100.0);
                             let max_scroll = (document_height - viewport_h).max(0.0);
                             {
                                 let tab = tab_manager.active_tab_mut();
@@ -633,14 +841,20 @@ fn main() {
 
                             // Native Browser Chrome (Fixed atop the viewport)
                             let chrome_commands = ui::build_chrome_display_list(
-                                viewport_width,
+                                &layout,
                                 &tab_manager,
+                                &chrome,
                                 &address_bar.url_text,
                                 is_bookmarked,
                                 blocked_trackers,
                                 &bookmark_manager,
                             );
                             paint_commands.extend(chrome_commands);
+                            paint_commands.extend(ui::build_context_menu_display_list(
+                                &context_menu,
+                                ui_scale,
+                                mouse_pos,
+                            ));
 
                             // Rasterize inline <svg> nodes or queue remote image fetches
                             for cmd in &paint_commands {

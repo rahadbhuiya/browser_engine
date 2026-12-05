@@ -8,10 +8,14 @@ pub mod devtools;
 pub mod internal_pages;
 pub mod navbar;
 pub mod tab;
+pub mod theme;
 
-pub use address_bar::AddressBar;
+pub use address_bar::{AddressBar, Suggestion, SuggestionKind};
 pub use bookmarks::{Bookmark, BookmarkManager};
-pub use chrome::{build_chrome_display_list, hit_test_chrome, ChromeClick, TOTAL_CHROME_HEIGHT};
+pub use chrome::{
+    build_chrome_display_list, build_context_menu_display_list, hit_test_chrome, is_clickable,
+    ChromeClick, ChromeLayout, ChromeState, MenuAction,
+};
 pub use context_menu::ContextMenu;
 pub use devtools::{DevTools, DevToolsTab};
 pub use internal_pages::render_internal_page;

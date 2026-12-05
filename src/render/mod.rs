@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
-use wgpu_glyph::{ab_glyph, GlyphBrush, GlyphBrushBuilder, Section, Text};
+use wgpu_glyph::{
+    FontId, GlyphBrush, GlyphBrushBuilder, Layout, Section, Text, VerticalAlign,
+};
 use winit::window::Window;
 
 pub mod image_decoder;
 pub mod svg;
+pub mod text;
 pub use image_decoder::{DecodedImage, ImageCache};
 
 use crate::paint::{Color, PaintCommand};
@@ -23,7 +26,46 @@ pub struct InstanceRaw {
     pub size: [f32; 2],
     pub color: [f32; 4],
     pub corner_radius: f32,
-    pub _padding: [f32; 3],
+    /// Shape selector (0 = fill, 1 = outline, 2 = shadow, 10+ = icons).
+    pub kind: f32,
+    /// Shape parameter: stroke width / blur radius in pixels.
+    pub param: f32,
+    pub _padding: f32,
+}
+
+impl InstanceRaw {
+    fn fill(position: [f32; 2], size: [f32; 2], color: [f32; 4], corner_radius: f32) -> Self {
+        InstanceRaw {
+            position,
+            size,
+            color,
+            corner_radius,
+            kind: 0.0,
+            param: 0.0,
+            _padding: 0.0,
+        }
+    }
+}
+
+/// Font slots registered with the glyph brush.
+/// Colour the surface is cleared to behind the page (the page background token).
+pub const PAGE_CLEAR: [f64; 3] = [0.063, 0.075, 0.098];
+
+const FONT_PAGE: usize = 0;
+const FONT_UI: usize = 1;
+const FONT_UI_BOLD: usize = 2;
+
+/// Shadow quads are inflated by this multiple of the blur radius (keep in
+/// sync with `SHADOW_PAD` in shader.wgsl).
+const SHADOW_PAD: f32 = 1.5;
+
+struct TextItem {
+    text: String,
+    pos: [f32; 2],
+    color: Color,
+    size: f32,
+    font: usize,
+    centered_vertically: bool,
 }
 
 #[repr(C)]
@@ -105,6 +147,9 @@ pub struct RenderState {
     // Text Rendering
     pub glyph_brush: GlyphBrush<()>,
     pub staging_belt: wgpu::util::StagingBelt,
+
+    /// Height (physical px) of the browser chrome; page content is clipped above it.
+    pub content_top: f32,
 }
 
 impl RenderState {
@@ -146,11 +191,16 @@ impl RenderState {
 
         // 3. Configure Surface
         let surface_caps = surface.get_capabilities(&adapter);
+        // All colours in the engine (CSS, chrome palette, glyph colours) are
+        // authored as sRGB values. Rendering them to an *sRGB* surface would
+        // gamma-encode them a second time and wash everything out, so we pick a
+        // linear (non-sRGB) surface format and write the values straight through,
+        // exactly like a browser compositor does.
         let surface_format = surface_caps
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb())
+            .find(|f| !f.is_srgb())
             .unwrap_or(surface_caps.formats[0]);
 
         let config = wgpu::SurfaceConfiguration {
@@ -254,6 +304,11 @@ impl RenderState {
                                 offset: 32,
                                 shader_location: 4,
                                 format: wgpu::VertexFormat::Float32,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 36,
+                                shader_location: 5,
+                                format: wgpu::VertexFormat::Float32x2,
                             },
                         ],
                     },
@@ -417,12 +472,14 @@ impl RenderState {
         });
 
         // 7. Setup Text Rendering with wgpu_glyph
-        // Arial font is standard on Windows. If it fails, fallback to standard bytes can be added,
-        // but since we run on Lester's system (Windows), Fonts/arial.ttf will exist.
-        let font_data = std::fs::read("C:\\Windows\\Fonts\\arial.ttf")
-            .unwrap_or_else(|_| panic!("Failed to load arial.ttf font from system directories."));
-        let font = ab_glyph::FontArc::try_from_vec(font_data).expect("Failed to parse arial.ttf");
-        let glyph_brush = GlyphBrushBuilder::using_font(font).build(&device, config.format);
+        // Slot 0 = web page face, slot 1 = UI face, slot 2 = UI semibold/bold.
+        let (page_font, ui_font, ui_bold_font) = text::load_fonts();
+        text::install(text::UiFonts {
+            regular: ui_font.clone(),
+            bold: ui_bold_font.clone(),
+        });
+        let glyph_brush = GlyphBrushBuilder::using_fonts(vec![page_font, ui_font, ui_bold_font])
+            .build(&device, config.format);
         let staging_belt = wgpu::util::StagingBelt::new(1024);
 
         RenderState {
@@ -444,6 +501,7 @@ impl RenderState {
             image_cache: ImageCache::new(),
             glyph_brush,
             staging_belt,
+            content_top: 100.0,
         }
     }
 
@@ -482,7 +540,7 @@ impl RenderState {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
@@ -546,52 +604,141 @@ impl RenderState {
                 label: Some("Render Encoder"),
             });
 
-        // 1. Separate Rectangles, Images, and Text Commands
-        let mut instances = Vec::new();
-        let mut text_sections = Vec::new();
+        // Every `BeginOverlay` starts a new layer: its rectangles *and* text are drawn
+        // above everything before it (page content, then chrome, then popups).
+        let mut layers: Vec<&[PaintCommand]> = Vec::new();
+        let mut start = 0;
+        for (i, cmd) in paint_commands.iter().enumerate() {
+            if matches!(cmd, PaintCommand::BeginOverlay) {
+                layers.push(&paint_commands[start..i]);
+                start = i + 1;
+            }
+        }
+        layers.push(&paint_commands[start..]);
+
+        for (idx, layer) in layers.iter().enumerate() {
+            if idx == 0 || !layer.is_empty() {
+                self.render_layer(&mut encoder, &view, layer, scroll_y, idx == 0, external_cache);
+            }
+        }
+
+        self.staging_belt.finish();
+        self.queue.submit(std::iter::once(encoder.finish()));
+        output.present();
+        self.staging_belt.recall();
+
+        Ok(())
+    }
+
+    /// Draws one layer: rectangles/shapes, then images, then text on top.
+    fn render_layer(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        paint_commands: &[PaintCommand],
+        scroll_y: f32,
+        clear: bool,
+        external_cache: Option<&ImageCache>,
+    ) {
+        let mut instances: Vec<InstanceRaw> = Vec::new();
+        let mut text_sections: Vec<TextItem> = Vec::new();
         let mut image_draws: Vec<([f32; 2], [f32; 2], String)> = Vec::new();
 
-        const CONTENT_TOP: f32 = 100.0; // TOTAL_CHROME_HEIGHT
+        let content_top = self.content_top;
+        let ypos = |y: f32, is_fixed: bool| -> f32 {
+            if is_fixed {
+                y
+            } else {
+                content_top + y - scroll_y
+            }
+        };
 
         for cmd in paint_commands {
             match cmd {
+                PaintCommand::BeginOverlay => {}
                 PaintCommand::DrawRect {
                     rect,
                     color,
                     border_radius,
                     is_fixed,
                 } => {
-                    let y_pos = if *is_fixed {
-                        rect.y
-                    } else {
-                        CONTENT_TOP + rect.y - scroll_y
-                    };
+                    let y_pos = ypos(rect.y, *is_fixed);
                     if !*is_fixed {
-                        if y_pos + rect.height <= CONTENT_TOP {
+                        if y_pos + rect.height <= content_top {
                             continue;
                         }
-                        let actual_y = y_pos.max(CONTENT_TOP);
+                        let actual_y = y_pos.max(content_top);
                         let diff = actual_y - y_pos;
                         let actual_h = (rect.height - diff).max(0.0);
                         if actual_h <= 0.0 {
                             continue;
                         }
-                        instances.push(InstanceRaw {
-                            position: [rect.x, actual_y],
-                            size: [rect.width, actual_h],
-                            color: [color.r, color.g, color.b, color.a],
-                            corner_radius: *border_radius,
-                            _padding: [0.0; 3],
-                        });
+                        instances.push(InstanceRaw::fill(
+                            [rect.x, actual_y],
+                            [rect.width, actual_h],
+                            [color.r, color.g, color.b, color.a],
+                            *border_radius,
+                        ));
                     } else {
-                        instances.push(InstanceRaw {
-                            position: [rect.x, y_pos],
-                            size: [rect.width, rect.height],
-                            color: [color.r, color.g, color.b, color.a],
-                            corner_radius: *border_radius,
-                            _padding: [0.0; 3],
-                        });
+                        instances.push(InstanceRaw::fill(
+                            [rect.x, y_pos],
+                            [rect.width, rect.height],
+                            [color.r, color.g, color.b, color.a],
+                            *border_radius,
+                        ));
                     }
+                }
+                PaintCommand::DrawBorder {
+                    rect,
+                    color,
+                    border_radius,
+                    width,
+                    is_fixed,
+                } => {
+                    instances.push(InstanceRaw {
+                        position: [rect.x, ypos(rect.y, *is_fixed)],
+                        size: [rect.width, rect.height],
+                        color: [color.r, color.g, color.b, color.a],
+                        corner_radius: *border_radius,
+                        kind: 1.0,
+                        param: *width,
+                        _padding: 0.0,
+                    });
+                }
+                PaintCommand::DrawShadow {
+                    rect,
+                    color,
+                    border_radius,
+                    blur,
+                    is_fixed,
+                } => {
+                    let pad = blur * SHADOW_PAD;
+                    instances.push(InstanceRaw {
+                        position: [rect.x - pad, ypos(rect.y, *is_fixed) - pad],
+                        size: [rect.width + pad * 2.0, rect.height + pad * 2.0],
+                        color: [color.r, color.g, color.b, color.a],
+                        corner_radius: *border_radius,
+                        kind: 2.0,
+                        param: *blur,
+                        _padding: 0.0,
+                    });
+                }
+                PaintCommand::DrawIcon {
+                    icon,
+                    rect,
+                    color,
+                    stroke,
+                    is_fixed,
+                } => {
+                    instances.push(InstanceRaw {
+                        position: [rect.x, ypos(rect.y, *is_fixed)],
+                        size: [rect.width, rect.height],
+                        color: [color.r, color.g, color.b, color.a],
+                        corner_radius: 0.0,
+                        kind: icon.shader_id(),
+                        param: *stroke,
+                        _padding: 0.0,
+                    });
                 }
                 PaintCommand::DrawText {
                     text,
@@ -600,15 +747,36 @@ impl RenderState {
                     font_size,
                     is_fixed,
                 } => {
-                    let y_pos = if *is_fixed {
-                        rect.y
-                    } else {
-                        CONTENT_TOP + rect.y - scroll_y
-                    };
-                    if !*is_fixed && y_pos < CONTENT_TOP {
+                    let y_pos = ypos(rect.y, *is_fixed);
+                    if !*is_fixed && y_pos < content_top {
                         continue;
                     }
-                    text_sections.push((text.clone(), [rect.x, y_pos], *color, *font_size));
+                    text_sections.push(TextItem {
+                        text: text.clone(),
+                        pos: [rect.x, y_pos],
+                        color: *color,
+                        size: *font_size,
+                        font: FONT_PAGE,
+                        centered_vertically: false,
+                    });
+                }
+                PaintCommand::DrawLabel {
+                    text,
+                    rect,
+                    color,
+                    font_size,
+                    bold,
+                    is_fixed,
+                } => {
+                    let y_mid = ypos(rect.y, *is_fixed) + rect.height * 0.5;
+                    text_sections.push(TextItem {
+                        text: text.clone(),
+                        pos: [rect.x, y_mid],
+                        color: *color,
+                        size: *font_size,
+                        font: if *bold { FONT_UI_BOLD } else { FONT_UI },
+                        centered_vertically: true,
+                    });
                 }
                 PaintCommand::DrawImage {
                     rect,
@@ -616,16 +784,12 @@ impl RenderState {
                     alt,
                     is_fixed,
                 } => {
-                    let y_pos = if *is_fixed {
-                        rect.y
-                    } else {
-                        CONTENT_TOP + rect.y - scroll_y
-                    };
-                    if !*is_fixed && y_pos + rect.height <= CONTENT_TOP {
+                    let y_pos = ypos(rect.y, *is_fixed);
+                    if !*is_fixed && y_pos + rect.height <= content_top {
                         continue;
                     }
                     let actual_y = if !*is_fixed {
-                        y_pos.max(CONTENT_TOP)
+                        y_pos.max(content_top)
                     } else {
                         y_pos
                     };
@@ -648,30 +812,31 @@ impl RenderState {
                         self.ensure_texture_uploaded(src, &decoded);
                         image_draws.push(([rect.x, actual_y], [rect.width, actual_h], src.clone()));
                     } else {
-                        // Fallback placeholder box and label while loading
-                        instances.push(InstanceRaw {
-                            position: [rect.x, actual_y],
-                            size: [rect.width, actual_h],
-                            color: [0.12, 0.16, 0.23, 1.0],
-                            corner_radius: 6.0,
-                            _padding: [0.0; 3],
-                        });
-                        if actual_y >= CONTENT_TOP {
+                        // Placeholder box and label while the image loads.
+                        instances.push(InstanceRaw::fill(
+                            [rect.x, actual_y],
+                            [rect.width, actual_h],
+                            [0.12, 0.16, 0.23, 1.0],
+                            6.0,
+                        ));
+                        if actual_y >= content_top {
                             let label =
                                 format!("Image [{}]", if alt.is_empty() { "Graphic" } else { alt });
-                            text_sections.push((
-                                label,
-                                [rect.x + 8.0, actual_y + 8.0],
-                                Color::new(0.22, 0.74, 0.97, 1.0),
-                                14.0,
-                            ));
+                            text_sections.push(TextItem {
+                                text: label,
+                                pos: [rect.x + 8.0, actual_y + 8.0],
+                                color: Color::new(0.22, 0.74, 0.97, 1.0),
+                                size: 14.0,
+                                font: FONT_PAGE,
+                                centered_vertically: false,
+                            });
                         }
                     }
                 }
             }
         }
 
-        // 2. Upload Instance Buffer for Rectangles
+        // Rectangles / shapes / icons
         let instance_buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -680,20 +845,24 @@ impl RenderState {
                 usage: wgpu::BufferUsages::VERTEX,
             });
 
-        // 3. Render Pass for Rectangles & Images
         {
+            let load = if clear {
+                wgpu::LoadOp::Clear(wgpu::Color {
+                    r: PAGE_CLEAR[0],
+                    g: PAGE_CLEAR[1],
+                    b: PAGE_CLEAR[2],
+                    a: 1.0,
+                })
+            } else {
+                wgpu::LoadOp::Load
+            };
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.043,
-                            g: 0.059,
-                            b: 0.098,
-                            a: 1.0,
-                        }),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -702,7 +871,6 @@ impl RenderState {
                 occlusion_query_set: None,
             });
 
-            // Draw Rectangles
             if !instances.is_empty() {
                 render_pass.set_pipeline(&self.render_pipeline);
                 render_pass.set_bind_group(0, &self.viewport_bind_group, &[]);
@@ -711,7 +879,6 @@ impl RenderState {
                 render_pass.draw(0..VERTICES.len() as u32, 0..instances.len() as u32);
             }
 
-            // Draw Textured Image Quads
             for (pos, size, src) in &image_draws {
                 if let Some((_, bind_group)) = self.gpu_image_cache.get(src) {
                     let img_instance = ImageInstanceRaw {
@@ -735,40 +902,37 @@ impl RenderState {
             }
         }
 
-        // 4. Queue Text to GlyphBrush
-        for (text, pos, color, font_size) in text_sections {
+        // Text on top of this layer's shapes
+        for item in &text_sections {
+            let layout = if item.centered_vertically {
+                Layout::default_single_line().v_align(VerticalAlign::Center)
+            } else {
+                Layout::default()
+            };
             self.glyph_brush.queue(Section {
-                screen_position: (pos[0], pos[1]),
+                screen_position: (item.pos[0], item.pos[1]),
                 bounds: (
-                    self.size.width as f32 - pos[0],
-                    self.size.height as f32 - pos[1],
+                    self.size.width as f32 - item.pos[0],
+                    self.size.height as f32 - item.pos[1] + item.size * 2.0,
                 ),
-                text: vec![Text::new(&text)
-                    .with_color([color.r, color.g, color.b, color.a])
-                    .with_scale(font_size)],
-                ..Default::default()
+                layout,
+                text: vec![Text::new(&item.text)
+                    .with_color([item.color.r, item.color.g, item.color.b, item.color.a])
+                    .with_scale(item.size)
+                    .with_font_id(FontId(item.font))],
             });
         }
 
-        // 5. Render Pass for Text (drawn on top of rectangles and images)
         self.glyph_brush
             .draw_queued(
                 &self.device,
                 &mut self.staging_belt,
-                &mut encoder,
-                &view,
+                encoder,
+                view,
                 self.size.width,
                 self.size.height,
             )
             .expect("Failed to draw queued glyphs");
-
-        // 6. Submit WGPU Commands
-        self.staging_belt.finish();
-        self.queue.submit(std::iter::once(encoder.finish()));
-        output.present();
-        self.staging_belt.recall();
-
-        Ok(())
     }
 }
 

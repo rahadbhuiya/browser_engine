@@ -32,13 +32,29 @@ impl ContextMenu {
         self.is_visible = false;
     }
 
+    /// Hit-test at 100% UI scale.
     pub fn get_item_at_click(&self, click_x: f32, click_y: f32) -> Option<&str> {
+        self.get_item_at_click_scaled(click_x, click_y, 1.0)
+    }
+
+    /// Panel size in physical pixels for a given UI scale.
+    pub fn size(&self, scale: f32) -> (f32, f32) {
+        (
+            Self::ITEM_WIDTH * scale,
+            self.items.len() as f32 * Self::ITEM_HEIGHT * scale,
+        )
+    }
+
+    pub const ITEM_WIDTH: f32 = 188.0;
+    pub const ITEM_HEIGHT: f32 = 32.0;
+
+    pub fn get_item_at_click_scaled(&self, click_x: f32, click_y: f32, scale: f32) -> Option<&str> {
         if !self.is_visible {
             return None;
         }
 
-        let width = 160.0;
-        let item_height = 28.0;
+        let width = Self::ITEM_WIDTH * scale;
+        let item_height = Self::ITEM_HEIGHT * scale;
         let total_height = self.items.len() as f32 * item_height;
 
         if click_x >= self.x
