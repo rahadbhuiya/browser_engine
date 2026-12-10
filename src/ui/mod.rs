@@ -14,7 +14,7 @@ pub use address_bar::{AddressBar, Suggestion, SuggestionKind};
 pub use bookmarks::{Bookmark, BookmarkManager};
 pub use chrome::{
     build_chrome_display_list, build_context_menu_display_list, hit_test_chrome, is_clickable,
-    ChromeClick, ChromeLayout, ChromeState, MenuAction,
+    omnibox_char_at, ChromeClick, ChromeLayout, ChromeState, MenuAction,
 };
 pub use context_menu::ContextMenu;
 pub use devtools::{DevTools, DevToolsTab};

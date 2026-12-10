@@ -1,5 +1,13 @@
 use super::navbar::NavBarHistory;
 
+/// A navigation that has started but not yet committed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingLoad {
+    pub token: u64,
+    pub url: String,
+    pub is_new: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Tab {
     pub id: usize,
@@ -14,9 +22,16 @@ pub struct Tab {
     pub scroll_velocity: f32,
     pub zoom_level: f32,
     pub history: NavBarHistory,
+    /// Set while a page is being fetched in the background.
+    pub loading: Option<PendingLoad>,
 }
 
 impl Tab {
+    /// URL the omnibox should show: the destination while loading.
+    pub fn display_url(&self) -> &str {
+        self.loading.as_ref().map(|l| l.url.as_str()).unwrap_or(&self.url)
+    }
+
     pub fn new(id: usize, title: &str, url: &str) -> Self {
         let mut history = NavBarHistory::default();
         history.navigate_to(url);
@@ -41,6 +56,7 @@ impl Tab {
             scroll_velocity: 0.0,
             zoom_level: 1.0,
             history,
+            loading: None,
         }
     }
 

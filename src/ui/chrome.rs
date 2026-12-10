@@ -67,11 +67,15 @@ pub enum ChromeClick {
 pub struct ChromeState {
     pub hover: ChromeClick,
     pub omnibox_focused: bool,
-    pub select_all: bool,
+    /// Caret (char index) and non-empty selection range of the omnibox.
+    pub cursor: usize,
+    pub selection: Option<(usize, usize)>,
     pub menu_open: bool,
     pub show_bookmarks_bar: bool,
     pub suggestions: Vec<Suggestion>,
     pub suggestion_index: usize,
+    /// Seconds since start; drives the spinner and the progress bar.
+    pub time: f32,
 }
 
 impl Default for ChromeState {
@@ -79,11 +83,13 @@ impl Default for ChromeState {
         ChromeState {
             hover: ChromeClick::None,
             omnibox_focused: false,
-            select_all: false,
+            cursor: 0,
+            selection: None,
             menu_open: false,
             show_bookmarks_bar: true,
             suggestions: Vec::new(),
             suggestion_index: 0,
+            time: 0.0,
         }
     }
 }
@@ -244,7 +250,7 @@ impl ChromeLayout {
         let omni_w = (menu_btn.x - u(10.0) - omni_x).max(u(200.0));
         let omnibox = r(omni_x, omni_y, omni_w, omni_h);
 
-        let sec = security_of(&tabs.active_tab().url);
+        let sec = security_of(tabs.active_tab().display_url());
         let chip_h = u(26.0);
         let chip_w = if sec == Security::Insecure {
             u(26.0) + txt::measure("Not secure", u(12.0), false) + u(4.0)
@@ -480,7 +486,7 @@ impl Painter {
     }
 
     fn icon(&mut self, icon: Icon, rect: Rect, color: Color, stroke: f32) {
-        self.cmds.push(PaintCommand::DrawIcon { icon, rect, color, stroke, is_fixed: true });
+        self.cmds.push(PaintCommand::DrawIcon { icon, rect, color, stroke, rotation: 0.0, is_fixed: true });
     }
 
     /// Left-aligned label vertically centred on `cy`.
@@ -571,7 +577,8 @@ pub fn build_chrome_display_list(
     let mut p = Painter { cmds: Vec::new(), t, s };
     let hair = s.max(1.0).round();
     let width = layout.width;
-    let active_url = tabs.active_tab().url.clone();
+    let active_url = tabs.active_tab().display_url().to_string();
+    let loading = tabs.active_tab().loading.is_some();
 
     p.cmds.push(PaintCommand::BeginOverlay);
 
@@ -615,10 +622,30 @@ pub fn build_chrome_display_list(
 
         // Favicon + title
         let fav = u(16.0);
-        p.favicon(r(rect.x + u(12.0), cy - fav / 2.0, fav, fav), &tab.url);
+        let fav_rect = r(rect.x + u(12.0), cy - fav / 2.0, fav, fav);
+        if tab.loading.is_some() {
+            p.cmds.push(PaintCommand::DrawIcon {
+                icon: Icon::Spinner,
+                rect: fav_rect,
+                color: t.accent,
+                stroke: u(2.0),
+                rotation: state.time * 6.5,
+                is_fixed: true,
+            });
+        } else {
+            p.favicon(fav_rect, &tab.url);
+        }
         let title_x = rect.x + u(36.0);
         let title_right = if slot.show_close { slot.close.x - u(4.0) } else { rect.x + rect.width - u(10.0) };
-        let title = if tab.title.trim().is_empty() { "Untitled" } else { tab.title.trim() };
+        let loading_title;
+        let title = if let Some(l) = &tab.loading {
+            loading_title = theme::host_of(&l.url);
+            if loading_title.is_empty() { "Loading…" } else { loading_title.as_str() }
+        } else if tab.title.trim().is_empty() {
+            "Untitled"
+        } else {
+            tab.title.trim()
+        };
         let size = u(12.5);
         let shown = txt::ellipsize(title, size, false, title_right - title_x);
         let color = if is_active { t.text } else { t.text_dim };
@@ -656,7 +683,13 @@ pub fn build_chrome_display_list(
     };
     nav(&mut p, layout.back, Icon::Back, can_back, state.hover == ChromeClick::Back);
     nav(&mut p, layout.forward, Icon::Forward, can_fwd, state.hover == ChromeClick::Forward);
-    nav(&mut p, layout.reload, Icon::Reload, true, state.hover == ChromeClick::Reload);
+    nav(
+        &mut p,
+        layout.reload,
+        if loading { Icon::Close } else { Icon::Reload },
+        true,
+        state.hover == ChromeClick::Reload,
+    );
 
     // Omnibox
     let omni = layout.omnibox;
@@ -699,14 +732,25 @@ pub fn build_chrome_display_list(
     let cy = omni.y + omni.height / 2.0;
     let size = u(13.5);
     if focused {
-        let shown = txt::ellipsize(address_text, size, false, max_w - u(4.0));
-        let w = txt::measure(&shown, size, false);
-        if state.select_all && !shown.is_empty() {
-            p.rect(r(text_x - u(2.0), cy - u(10.0), w + u(4.0), u(20.0)), t.accent_soft, u(3.0));
+        let chars: Vec<char> = address_text.chars().collect();
+        let cursor = state.cursor.min(chars.len());
+        let (start, shown) = omnibox_view(&chars, cursor, size, max_w - u(4.0));
+        let prefix_w = |upto: usize| -> f32 {
+            let upto = upto.clamp(start, start + shown.chars().count());
+            let pre: String = chars[start..upto].iter().collect();
+            txt::measure(&pre, size, false)
+        };
+        if let Some((a, b)) = state.selection {
+            let xa = text_x + prefix_w(a.max(start));
+            let xb = text_x + prefix_w(b);
+            if xb > xa {
+                p.rect(r(xa, cy - u(10.0), xb - xa, u(20.0)), t.accent_soft, u(2.0));
+            }
         }
         p.label(&shown, text_x, cy, t.text, size, false);
-        if !state.select_all {
-            p.rect(r(text_x + w + u(1.0), cy - u(9.0), u(1.5).max(1.0), u(18.0)), t.accent, 0.0);
+        let blink_on = ((state.time * 1.6) as i64) % 2 == 0 || state.selection.is_some();
+        if blink_on {
+            p.rect(r(text_x + prefix_w(cursor), cy - u(9.0), u(1.5).max(1.0), u(18.0)), t.accent, 0.0);
         }
     } else if matches!(active_url.trim(), "kestrel://newtab" | "about:blank" | "") {
         p.label("Search or enter address", text_x, cy, t.text_dim, size, false);
@@ -786,6 +830,18 @@ pub fn build_chrome_display_list(
     for i in 0..5 {
         let a = 0.20 * (1.0 - i as f32 / 5.0).powi(2);
         p.rect(r(0.0, layout.total_h + i as f32 * hair, width, hair), Color::new(0.0, 0.0, 0.0, a), 0.0);
+    }
+
+    // Indeterminate progress bar while the active tab loads.
+    if loading {
+        let bar_h = u(2.0).max(2.0);
+        let seg = width * 0.30;
+        let x = ((state.time * 0.9) % 1.4 - 0.3) * width;
+        let x0 = x.max(0.0);
+        let x1 = (x + seg).min(width);
+        if x1 > x0 {
+            p.rect(r(x0, layout.total_h - bar_h, x1 - x0, bar_h), t.accent, 0.0);
+        }
     }
 
     // ── 4. Popups (own overlay layer so they cover the chrome's text) ───────
@@ -1041,4 +1097,55 @@ mod tests {
         let seg = display_segments("https://example.com/", &t);
         assert_eq!(seg.len(), 1);
     }
+}
+
+/// The visible slice of the omnibox text while editing: scrolls horizontally so
+/// the caret stays in view. Returns (first visible char index, visible text).
+pub fn omnibox_view(chars: &[char], cursor: usize, size: f32, max_w: f32) -> (usize, String) {
+    let mut start = 0usize;
+    while start < cursor {
+        let pre: String = chars[start..cursor].iter().collect();
+        if txt::measure(&pre, size, false) <= max_w - size * 0.5 {
+            break;
+        }
+        start += 1;
+    }
+    let tail: String = chars[start..].iter().collect();
+    // Clip the tail without adding an ellipsis (the caret math assumes 1:1 chars).
+    let mut out = String::new();
+    for c in tail.chars() {
+        out.push(c);
+        if txt::measure(&out, size, false) > max_w {
+            out.pop();
+            break;
+        }
+    }
+    (start, out)
+}
+
+/// Where omnibox text starts (x) for the current layout.
+pub fn omnibox_text_x(layout: &ChromeLayout) -> f32 {
+    layout.chip.x + layout.chip.width + 6.0 * layout.scale
+}
+
+/// Maps a mouse x position to a char index in the (focused) omnibox text.
+pub fn omnibox_char_at(layout: &ChromeLayout, text: &str, cursor: usize, x: f32) -> usize {
+    let s = layout.scale;
+    let size = 13.5 * s;
+    let max_w = (layout.shield.x - 8.0 * s - omnibox_text_x(layout)).max(0.0);
+    let chars: Vec<char> = text.chars().collect();
+    let (start, shown) = omnibox_view(&chars, cursor.min(chars.len()), size, max_w - 4.0 * s);
+    let rel = x - omnibox_text_x(layout);
+    let n = shown.chars().count();
+    let mut best = start;
+    let mut best_d = f32::MAX;
+    for i in 0..=n {
+        let pre: String = chars[start..start + i].iter().collect();
+        let d = (txt::measure(&pre, size, false) - rel).abs();
+        if d < best_d {
+            best_d = d;
+            best = start + i;
+        }
+    }
+    best
 }

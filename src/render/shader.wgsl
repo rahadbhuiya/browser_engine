@@ -148,7 +148,7 @@ fn sd_shield_outline(p: vec2<f32>) -> f32 {
 }
 
 // Returns the signed distance (in icon units, negative = covered) for `kind`.
-fn icon_sdf(kind: i32, p_in: vec2<f32>, sw: f32) -> f32 {
+fn icon_sdf(kind: i32, p_in: vec2<f32>, sw: f32, spin: f32) -> f32 {
     let h = sw * 0.5;
     var p = p_in;
     var d = 1000.0;
@@ -276,6 +276,21 @@ fn icon_sdf(kind: i32, p_in: vec2<f32>, sw: f32) -> f32 {
             d = min(sd_ring(p, vec2<f32>(12.0, 12.0), 5.6),
                 min(sd_ring(p, vec2<f32>(12.0, 12.0), 2.3), teeth)) - h;
         }
+        // Spinner: ~250 degree arc rotated by `spin` radians.
+        case 28: {
+            let q = p - vec2<f32>(12.0, 12.0);
+            let r = 8.0;
+            var a = atan2(q.y, q.x) - spin;
+            a = a - 2.0 * PI * floor(a / (2.0 * PI)); // wrap to [0, 2pi)
+            let span = 4.4;
+            var arc = abs(length(q) - r);
+            if (a > span) {
+                let e0 = vec2<f32>(12.0, 12.0) + r * vec2<f32>(cos(spin), sin(spin));
+                let e1 = vec2<f32>(12.0, 12.0) + r * vec2<f32>(cos(spin + span), sin(spin + span));
+                arc = min(length(p - e0), length(p - e1));
+            }
+            d = arc - h;
+        }
         default: {
             d = 1000.0;
         }
@@ -328,7 +343,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Vector icons.
     let ups = 24.0 / max(min(in.rect_size.x, in.rect_size.y), 1.0);
     let u = in.local_pos / in.rect_size * 24.0;
-    let d = icon_sdf(kind, u, param * ups);
+    let d = icon_sdf(kind, u, param * ups, in.corner_radius);
     let alpha = 1.0 - smoothstep(-0.5 * ups, 0.5 * ups, d);
     if (alpha <= 0.002) {
         discard;

@@ -124,6 +124,8 @@ pub enum Icon {
     Globe,
     Check,
     Gear,
+    /// Indeterminate loading spinner; animate with `DrawIcon::rotation`.
+    Spinner,
 }
 
 impl Icon {
@@ -148,6 +150,7 @@ impl Icon {
             Icon::Globe => 25.0,
             Icon::Check => 26.0,
             Icon::Gear => 27.0,
+            Icon::Spinner => 28.0,
         }
     }
 }
@@ -195,6 +198,8 @@ pub enum PaintCommand {
         rect: Rect,
         color: Color,
         stroke: f32,
+        /// Radians; only the spinner uses it.
+        rotation: f32,
         is_fixed: bool,
     },
     /// UI label. Unlike `DrawText` it uses the UI typeface, can be bold, and is

@@ -5,6 +5,7 @@ pub mod cookie;
 pub mod downloader;
 pub mod fetch;
 pub mod http;
+pub mod page_loader;
 pub mod resource_loader;
 pub mod url_parser;
 pub mod websocket;
@@ -13,6 +14,7 @@ pub use cache::{CacheEntry, CacheStorageManager, ServiceWorkerManager, ServiceWo
 pub use cookie::{Cookie, CookieJar, SameSite};
 pub use downloader::{DownloadItem, DownloadManager};
 pub use fetch::fetch;
+pub use page_loader::{error_page_html, LoadedPage, PageLoader};
 pub use http::{HttpRequest, HttpResponse, UserAgentMode};
 pub use resource_loader::{
     discover_resources, resolve_url, AsyncImagePipeline, DiscoveredResources, ResourceLoader,

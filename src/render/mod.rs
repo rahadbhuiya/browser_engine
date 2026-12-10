@@ -728,13 +728,14 @@ impl RenderState {
                     rect,
                     color,
                     stroke,
+                    rotation,
                     is_fixed,
                 } => {
                     instances.push(InstanceRaw {
                         position: [rect.x, ypos(rect.y, *is_fixed)],
                         size: [rect.width, rect.height],
                         color: [color.r, color.g, color.b, color.a],
-                        corner_radius: 0.0,
+                        corner_radius: *rotation,
                         kind: icon.shader_id(),
                         param: *stroke,
                         _padding: 0.0,
